@@ -1,0 +1,820 @@
+import CoreEngine
+import CoreModels
+import SwiftUI
+
+struct MasteryGraphView: View {
+    @Bindable var appState: AppState
+
+    @State private var scale: CGFloat = 1.0
+    @State private var offset: CGSize = .zero
+    @State private var dragStartOffset: CGSize = .zero
+    @State private var isDragging: Bool = false
+    @State private var viewportSize: CGSize = CGSize(width: 900, height: 640)
+
+    private let nodeWidth: CGFloat = 186
+    private let nodeHeight: CGFloat = 72
+
+    private var selectedConcept: Concept? {
+        guard let id = appState.selectedGraphNodeID else { return nil }
+        return appState.concepts.first(where: { $0.id == id })
+    }
+
+    private var selectedNote: Note? {
+        guard let id = appState.selectedGraphNodeID else { return nil }
+        return appState.notes.first(where: { $0.id == id })
+    }
+
+    private var selectedSource: SourceDTO? {
+        guard let id = appState.selectedGraphNodeID else { return nil }
+        return appState.sources.first(where: { $0.id == id })
+    }
+
+    private var hasAnyStaleNode: Bool {
+        appState.graphLayout.nodes.contains(where: \.hasStaleRing)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            graphToolbar
+            Divider()
+
+            HSplitView {
+                ZStack {
+                    graphCanvasContainer
+                    legendOverlay
+                }
+                .frame(minWidth: 540, maxWidth: .infinity, maxHeight: .infinity)
+                .background(OLNTheme.editorBackground)
+
+                if appState.selectedGraphNodeID != nil {
+                    nodeInspectorDrawer
+                        .frame(minWidth: 290, idealWidth: 330, maxWidth: 380)
+                }
+            }
+        }
+        .onAppear {
+            fitToView()
+        }
+        .onChange(of: appState.graphLayout.nodes.count) { _, _ in
+            fitToView()
+        }
+        .onChange(of: appState.graphViewMode) { _, _ in
+            fitToView()
+        }
+    }
+
+    // MARK: - Top Graph Control Bar
+
+    private var graphToolbar: some View {
+        HStack(spacing: 12) {
+            Picker("Graph View", selection: Binding(
+                get: { appState.graphViewMode },
+                set: { mode in
+                    Task { await appState.setGraphMode(mode) }
+                }
+            )) {
+                ForEach(GraphViewMode.allCases) { mode in
+                    Text(mode.rawValue).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 280)
+
+            if appState.graphViewMode == .egoView {
+                Menu {
+                    Section("Concepts") {
+                        ForEach(appState.concepts) { concept in
+                            Button(concept.canonicalName) {
+                                Task {
+                                    await appState.focusEgoGraph(on: GraphNodeRef(kind: .concept, id: concept.id))
+                                }
+                            }
+                        }
+                    }
+                    Section("Notes") {
+                        ForEach(appState.notes) { note in
+                            Button(note.title) {
+                                Task {
+                                    await appState.focusEgoGraph(on: GraphNodeRef(kind: .note, id: note.id))
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "scope")
+                        Text(egoCenterTitle)
+                            .lineLimit(1)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9))
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(OLNTheme.windowBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                    )
+                }
+                .menuStyle(.borderlessButton)
+            }
+
+            if appState.bottleneckGoalConceptID != nil {
+                Button {
+                    Task { await appState.highlightBottlenecks(for: nil) }
+                } label: {
+                    PillBadge(
+                        text: "Bottleneck Mode Active (\(appState.bottleneckConceptIDs.count)) · Clear",
+                        systemImage: "exclamationmark.triangle.fill",
+                        tint: OLNTheme.fragileCoral,
+                        filled: true
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer()
+
+            PillBadge(
+                text: "\(appState.graphLayout.nodes.count) nodes · \(appState.graphLayout.edges.count) edges · 0 loose cards",
+                tint: OLNTheme.unexploredSlate
+            )
+
+            // Zoom Controls
+            HStack(spacing: 4) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        scale = max(0.35, scale / 1.2)
+                    }
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Text("\(Int((scale * 100).rounded()))%")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .frame(width: 44)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        scale = min(2.4, scale * 1.2)
+                    }
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("Fit") {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        fitToView()
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(OLNTheme.cardBackground)
+    }
+
+    private var egoCenterTitle: String {
+        guard let ref = appState.egoCenterRef else { return "Pick Center Node" }
+        switch ref.kind {
+        case .concept:
+            return appState.concepts.first(where: { $0.id == ref.id })?.canonicalName ?? "Concept"
+        case .note:
+            return appState.notes.first(where: { $0.id == ref.id })?.title ?? "Note"
+        case .source:
+            return appState.sources.first(where: { $0.id == ref.id })?.title ?? "Source"
+        case .studyItem:
+            return "Item"
+        }
+    }
+
+    // MARK: - High-FPS SwiftUI Canvas Graph
+
+    private var graphCanvasContainer: some View {
+        GeometryReader { geo in
+            Group {
+                if hasAnyStaleNode {
+                    TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                        let phase = timeline.date.timeIntervalSinceReferenceDate
+                        graphCanvas(pulsePhase: phase, size: geo.size)
+                    }
+                } else {
+                    graphCanvas(pulsePhase: 0.0, size: geo.size)
+                }
+            }
+            .onAppear {
+                viewportSize = geo.size
+                fitToView()
+            }
+            .onChange(of: geo.size) { _, newSize in
+                viewportSize = newSize
+            }
+            .gesture(
+                DragGesture(minimumDistance: 2)
+                    .onChanged { value in
+                        if !isDragging {
+                            isDragging = true
+                            dragStartOffset = offset
+                        }
+                        offset = CGSize(
+                            width: dragStartOffset.width + value.translation.width,
+                            height: dragStartOffset.height + value.translation.height
+                        )
+                    }
+                    .onEnded { _ in
+                        isDragging = false
+                    }
+            )
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { mag in
+                        let clamped = min(max(scale * mag, 0.35), 2.4)
+                        scale = clamped
+                    }
+            )
+            .onTapGesture { location in
+                handleCanvasTap(at: location)
+            }
+        }
+    }
+
+    private func graphCanvas(pulsePhase: TimeInterval, size: CGSize) -> some View {
+        let layout = appState.graphLayout
+        let selectedID = appState.selectedGraphNodeID
+        let bottleneckSet = Set(appState.bottleneckConceptIDs)
+        let goalID = appState.bottleneckGoalConceptID
+        let pulse = 0.5 + 0.5 * sin(pulsePhase * 3.4)
+
+        return Canvas { context, canvasSize in
+            // Subtle architectural dot grid
+            drawDotGrid(in: &context, size: canvasSize)
+
+            // Apply world -> screen transform
+            let tx = offset.width
+            let ty = offset.height
+            let s = scale
+
+            func toScreen(_ pt: GraphPoint) -> CGPoint {
+                CGPoint(x: CGFloat(pt.x) * s + tx, y: CGFloat(pt.y) * s + ty)
+            }
+
+            let nodeByRef = Dictionary(uniqueKeysWithValues: layout.nodes.map { ($0.ref, $0) })
+
+            // 1. Draw Typed Directed Edges
+            for edge in layout.edges {
+                guard let fromNode = nodeByRef[edge.from],
+                      let toNode = nodeByRef[edge.to] else { continue }
+
+                let dimmed = fromNode.isDimmed && toNode.isDimmed
+                let edgeColor = colorForEdge(edge.edgeType).opacity(dimmed ? 0.16 : 0.78)
+                let start = toScreen(fromNode.position)
+                let end = toScreen(toNode.position)
+
+                // Trim endpoints to node box boundaries for crisp arrowheads
+                let (p0, p3) = trimEdgeEndpoints(from: start, to: end, halfW: (nodeWidth * s) / 2.0 + 4, halfH: (nodeHeight * s) / 2.0 + 4)
+
+                var path = Path()
+                path.move(to: p0)
+                if edge.controlPoints.count == 4 {
+                    let c1 = toScreen(edge.controlPoints[1])
+                    let c2 = toScreen(edge.controlPoints[2])
+                    path.addCurve(to: p3, control1: c1, control2: c2)
+                } else {
+                    let midX = (p0.x + p3.x) / 2.0
+                    path.addCurve(
+                        to: p3,
+                        control1: CGPoint(x: midX, y: p0.y),
+                        control2: CGPoint(x: midX, y: p3.y)
+                    )
+                }
+
+                let dash: [CGFloat] = (edge.isDashed || edge.edgeType == .contrastsWith || edge.edgeType == .contradicts)
+                    ? [6 * s, 4 * s]
+                    : []
+
+                context.stroke(
+                    path,
+                    with: .color(edgeColor),
+                    style: StrokeStyle(lineWidth: max(1.2, 2.0 * s), lineCap: .round, dash: dash)
+                )
+
+                // Arrowhead at p3
+                let prevCtrl = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[2]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p3.y)
+                drawArrowhead(in: &context, tip: p3, from: prevCtrl, color: edgeColor, scale: s)
+
+                // Edge type label when zoomed sufficiently
+                if s >= 0.72 && !dimmed {
+                    let mid = CGPoint(x: (p0.x + p3.x) / 2.0, y: (p0.y + p3.y) / 2.0 - 9 * s)
+                    let label = Text(OLNTheme.label(for: edge.edgeType))
+                        .font(.system(size: max(8.5, 9.5 * s), weight: .semibold))
+                        .foregroundStyle(edgeColor)
+                    context.draw(label, at: mid, anchor: .center)
+                }
+            }
+
+            // 2. Draw Disciplined 4-Node Ontology Cards (Zero Loose Flashcard Dots!)
+            for node in layout.nodes {
+                let center = toScreen(node.position)
+                let w = nodeWidth * s
+                let h = nodeHeight * s
+                let rect = CGRect(x: center.x - w / 2.0, y: center.y - h / 2.0, width: w, height: h)
+
+                // Viewport culling for 60-120 FPS performance
+                let expandedViewport = CGRect(origin: .zero, size: canvasSize).insetBy(dx: -w, dy: -h)
+                guard expandedViewport.intersects(rect) else { continue }
+
+                let opacity: Double = node.isDimmed ? 0.25 : 1.0
+                let isSelected = (selectedID == node.id)
+                let isBottleneck = bottleneckSet.contains(node.id)
+                let isGoal = (goalID == node.id)
+                let accent = accentColor(for: node)
+                let cornerRadius: CGFloat = node.ref.kind == .concept ? 13 * s : (node.ref.kind == .note ? 8 * s : 6 * s)
+                let roundedPath = Path(roundedRect: rect, cornerRadius: cornerRadius)
+
+                // Pulsing Indigo Stale Upstream Halo (#6366F1)
+                if node.hasStaleRing {
+                    let expand = (5.0 + 4.5 * pulse) * s
+                    let haloRect = rect.insetBy(dx: -expand, dy: -expand)
+                    let haloPath = Path(roundedRect: haloRect, cornerRadius: cornerRadius + expand * 0.6)
+                    context.stroke(
+                        haloPath,
+                        with: .color(OLNTheme.staleIndigo.opacity((0.35 + 0.50 * pulse) * opacity)),
+                        style: StrokeStyle(lineWidth: max(2.0, 3.2 * s))
+                    )
+                }
+
+                // Bottleneck Highlight Glow
+                if isBottleneck {
+                    let bRect = rect.insetBy(dx: -4 * s, dy: -4 * s)
+                    let bPath = Path(roundedRect: bRect, cornerRadius: cornerRadius + 3 * s)
+                    context.stroke(
+                        bPath,
+                        with: .color(OLNTheme.fragileCoral.opacity(0.85)),
+                        style: StrokeStyle(lineWidth: max(2.2, 3.0 * s), dash: [5 * s, 3 * s])
+                    )
+                }
+
+                // Card Fill
+                context.fill(
+                    roundedPath,
+                    with: .color(Color(nsColor: .controlBackgroundColor).opacity(opacity))
+                )
+
+                // Left Mastery Accent Bar
+                let barRect = CGRect(x: rect.minX, y: rect.minY, width: 7 * s, height: rect.height)
+                var barClip = context
+                barClip.clip(to: roundedPath)
+                barClip.fill(Path(barRect), with: .color(accent.opacity(opacity)))
+
+                // Border
+                let borderColor: Color = isSelected
+                    ? Color.accentColor
+                    : (isGoal ? OLNTheme.pinnedTierBlue : accent.opacity(0.65))
+                context.stroke(
+                    roundedPath,
+                    with: .color(borderColor.opacity(opacity)),
+                    style: StrokeStyle(lineWidth: isSelected || isGoal ? max(2.0, 2.5 * s) : max(1.0, 1.4 * s))
+                )
+
+                // Node Text & Active/Due Item Count Badges (zoom-gated cleanly)
+                if s >= 0.45 {
+                    let titleText = Text(node.title)
+                        .font(.system(size: max(9, 12 * s), weight: .bold))
+                        .foregroundStyle(Color.primary.opacity(opacity))
+                    let titlePos = CGPoint(x: rect.minX + 14 * s, y: rect.minY + 18 * s)
+                    context.draw(titleText, at: titlePos, anchor: .leading)
+
+                    let subtitle: String
+                    if node.ref.kind == .concept {
+                        let masteryLabel = node.masteryState.map(OLNTheme.label(for:)) ?? "Concept"
+                        let dueStr = node.dueItemCount > 0 ? " · \(node.dueItemCount) due" : ""
+                        subtitle = "\(masteryLabel) · \(node.activeItemCount) card\(node.activeItemCount == 1 ? "" : "s")\(dueStr)"
+                    } else if node.ref.kind == .note {
+                        subtitle = "Markdown Note"
+                    } else {
+                        subtitle = "Pinned Source"
+                    }
+
+                    let subText = Text(subtitle)
+                        .font(.system(size: max(8, 10 * s), weight: .semibold, design: .monospaced))
+                        .foregroundStyle(accent.opacity(opacity))
+                    let subPos = CGPoint(x: rect.minX + 14 * s, y: rect.maxY - 17 * s)
+                    context.draw(subText, at: subPos, anchor: .leading)
+                }
+
+                // Due badge pill at top-right if due > 0
+                if node.dueItemCount > 0 && s >= 0.55 {
+                    let badgeRadius = 10 * s
+                    let badgeCenter = CGPoint(x: rect.maxX - 14 * s, y: rect.minY + 14 * s)
+                    let badgeCircle = Path(ellipseIn: CGRect(
+                        x: badgeCenter.x - badgeRadius,
+                        y: badgeCenter.y - badgeRadius,
+                        width: badgeRadius * 2,
+                        height: badgeRadius * 2
+                    ))
+                    context.fill(badgeCircle, with: .color(OLNTheme.consolidatingAmber.opacity(opacity)))
+                    let numText = Text("\(node.dueItemCount)")
+                        .font(.system(size: max(8, 10 * s), weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.white.opacity(opacity))
+                    context.draw(numText, at: badgeCenter, anchor: .center)
+                }
+            }
+        }
+    }
+
+    private func drawDotGrid(in context: inout GraphicsContext, size: CGSize) {
+        let spacing: CGFloat = max(22, 28 * scale)
+        let startX = offset.width.truncatingRemainder(dividingBy: spacing)
+        let startY = offset.height.truncatingRemainder(dividingBy: spacing)
+        let dotColor = Color(nsColor: .separatorColor).opacity(0.32)
+
+        var x = startX
+        while x < size.width {
+            var y = startY
+            while y < size.height {
+                let rect = CGRect(x: x - 1, y: y - 1, width: 2, height: 2)
+                context.fill(Path(ellipseIn: rect), with: .color(dotColor))
+                y += spacing
+            }
+            x += spacing
+        }
+    }
+
+    private func trimEdgeEndpoints(
+        from start: CGPoint,
+        to end: CGPoint,
+        halfW: CGFloat,
+        halfH: CGFloat
+    ) -> (CGPoint, CGPoint) {
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        guard abs(dx) > 0.1 || abs(dy) > 0.1 else { return (start, end) }
+
+        func borderInset(vx: CGFloat, vy: CGFloat) -> CGPoint {
+            let tx = abs(vx) > 0.001 ? halfW / abs(vx) : .greatestFiniteMagnitude
+            let ty = abs(vy) > 0.001 ? halfH / abs(vy) : .greatestFiniteMagnitude
+            let t = min(tx, ty)
+            return CGPoint(x: vx * t, y: vy * t)
+        }
+
+        let startDelta = borderInset(vx: dx, vy: dy)
+        let endDelta = borderInset(vx: -dx, vy: -dy)
+        return (
+            CGPoint(x: start.x + startDelta.x, y: start.y + startDelta.y),
+            CGPoint(x: end.x + endDelta.x, y: end.y + endDelta.y)
+        )
+    }
+
+    private func drawArrowhead(
+        in context: inout GraphicsContext,
+        tip: CGPoint,
+        from origin: CGPoint,
+        color: Color,
+        scale s: CGFloat
+    ) {
+        let angle = atan2(tip.y - origin.y, tip.x - origin.x)
+        let len: CGFloat = max(7.0, 9.0 * s)
+        let spread: CGFloat = 0.45
+
+        let p1 = CGPoint(
+            x: tip.x - len * cos(angle - spread),
+            y: tip.y - len * sin(angle - spread)
+        )
+        let p2 = CGPoint(
+            x: tip.x - len * cos(angle + spread),
+            y: tip.y - len * sin(angle + spread)
+        )
+
+        var arrow = Path()
+        arrow.move(to: tip)
+        arrow.addLine(to: p1)
+        arrow.addLine(to: p2)
+        arrow.closeSubpath()
+        context.fill(arrow, with: .color(color))
+    }
+
+    private func accentColor(for node: GraphLayoutNode) -> Color {
+        switch node.ref.kind {
+        case .concept:
+            return OLNTheme.color(for: node.masteryState ?? .unexplored)
+        case .note:
+            return OLNTheme.userNotePurple
+        case .source:
+            return OLNTheme.pinnedTierBlue
+        case .studyItem:
+            return OLNTheme.unexploredSlate
+        }
+    }
+
+    private func colorForEdge(_ type: GraphEdgeType) -> Color {
+        switch type {
+        case .prerequisiteOf: return OLNTheme.pinnedTierBlue
+        case .contrastsWith: return OLNTheme.consolidatingAmber
+        case .contradicts: return OLNTheme.fragileCoral
+        case .citedIn: return OLNTheme.supplementalTeal
+        default: return OLNTheme.unexploredSlate
+        }
+    }
+
+    private func handleCanvasTap(at location: CGPoint) {
+        let w = nodeWidth * scale
+        let h = nodeHeight * scale
+        for node in appState.graphLayout.nodes.reversed() {
+            let cx = CGFloat(node.position.x) * scale + offset.width
+            let cy = CGFloat(node.position.y) * scale + offset.height
+            let rect = CGRect(x: cx - w / 2.0, y: cy - h / 2.0, width: w, height: h)
+            if rect.contains(location) {
+                appState.selectedGraphNodeID = node.id
+                appState.selectedGraphNodeKind = node.ref.kind
+                return
+            }
+        }
+        appState.selectedGraphNodeID = nil
+        appState.selectedGraphNodeKind = nil
+    }
+
+    private func fitToView() {
+        let layout = appState.graphLayout
+        guard !layout.nodes.isEmpty else {
+            scale = 1.0
+            offset = .zero
+            return
+        }
+
+        let minX = (layout.nodes.map(\.position.x).min() ?? 0) - Double(nodeWidth) * 0.65
+        let maxX = (layout.nodes.map(\.position.x).max() ?? 0) + Double(nodeWidth) * 0.65
+        let minY = (layout.nodes.map(\.position.y).min() ?? 0) - Double(nodeHeight) * 0.85
+        let maxY = (layout.nodes.map(\.position.y).max() ?? 0) + Double(nodeHeight) * 0.85
+
+        let contentW = max(240, maxX - minX)
+        let contentH = max(180, maxY - minY)
+        let availW = max(360, Double(viewportSize.width) - 64)
+        let availH = max(280, Double(viewportSize.height) - 96)
+
+        let fitScale = min(1.15, max(0.45, min(availW / contentW, availH / contentH)))
+        let midX = (minX + maxX) / 2.0
+        let midY = (minY + maxY) / 2.0
+
+        scale = CGFloat(fitScale)
+        offset = CGSize(
+            width: Double(viewportSize.width) / 2.0 - midX * fitScale,
+            height: Double(viewportSize.height) / 2.0 - midY * fitScale
+        )
+    }
+
+    // MARK: - Bottom-Left Mastery Heatmap Legend
+
+    private var legendOverlay: some View {
+        VStack {
+            Spacer()
+            HStack {
+                HStack(spacing: 12) {
+                    legendSwatch(OLNTheme.masteredEmerald, "Mastered")
+                    legendSwatch(OLNTheme.consolidatingAmber, "Consolidating")
+                    legendSwatch(OLNTheme.fragileCoral, "Fragile")
+                    legendSwatch(OLNTheme.unexploredSlate, "Unexplored")
+                    HStack(spacing: 5) {
+                        Circle()
+                            .strokeBorder(OLNTheme.staleIndigo, lineWidth: 2)
+                            .frame(width: 10, height: 10)
+                        Text("Stale Ring")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(.regularMaterial, in: Capsule(style: .continuous))
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                )
+                .padding(14)
+                Spacer()
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func legendSwatch(_ color: Color, _ title: String) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(color)
+                .frame(width: 9, height: 9)
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+        }
+    }
+
+    // MARK: - Right Node Inspector Drawer
+
+    private var nodeInspectorDrawer: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text("Node Inspector")
+                        .font(.system(size: 13.5, weight: .bold))
+                    Spacer()
+                    Button {
+                        appState.selectedGraphNodeID = nil
+                        appState.selectedGraphNodeKind = nil
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if let concept = selectedConcept {
+                    conceptInspectorBody(concept)
+                } else if let note = selectedNote {
+                    VStack(alignment: .leading, spacing: 10) {
+                        PillBadge(text: "Markdown Note", tint: OLNTheme.userNotePurple)
+                        Text(note.title)
+                            .font(.system(size: 16, weight: .bold))
+                        Button("Open in Notes Editor") {
+                            appState.selectedSection = .notes
+                            Task { await appState.selectNote(note.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                } else if let source = selectedSource {
+                    VStack(alignment: .leading, spacing: 10) {
+                        PillBadge(text: OLNTheme.badgeTitle(for: source.trustTier), tint: OLNTheme.pinnedTierBlue)
+                        Text(source.title)
+                            .font(.system(size: 16, weight: .bold))
+                        Button("Open in Source Reader") {
+                            appState.selectedSection = .sources
+                            Task { await appState.loadSourceReader(sourceID: source.id) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(OLNTheme.windowBackground)
+    }
+
+    private func conceptInspectorBody(_ concept: Concept) -> some View {
+        let isGoalHighlighted = appState.bottleneckGoalConceptID == concept.id
+        let masteryColor = OLNTheme.color(for: concept.cachedMasteryState)
+
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    PillBadge(text: OLNTheme.label(for: concept.cachedMasteryState), tint: masteryColor, filled: true)
+                    if concept.hasStaleAnchors {
+                        PillBadge(text: "Stale Upstream", systemImage: "exclamationmark.triangle.fill", tint: OLNTheme.staleIndigo, filled: true)
+                    }
+                }
+                Text(concept.canonicalName)
+                    .font(.system(size: 17, weight: .bold))
+                if !concept.summary.isEmpty {
+                    Text(concept.summary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // Metrics Grid
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                metricBox("Retrievability R", OLNFormatters.percentage(concept.cachedRetrievability), masteryColor)
+                metricBox("Median Stability S", String(format: "%.1fd", concept.cachedMedianStability), OLNTheme.pinnedTierBlue)
+                metricBox("Active Cards", "\(concept.activeItemCount)", OLNTheme.unexploredSlate)
+                metricBox("Due / Leeches", "\(concept.dueItemCount) / \(concept.leechItemCount)", concept.dueItemCount > 0 ? OLNTheme.consolidatingAmber : OLNTheme.unexploredSlate)
+            }
+
+            // Weak-Prerequisite Bottleneck Finder Toggle (PRD FR-5.4)
+            Button {
+                Task { await appState.highlightBottlenecks(for: concept.id) }
+            } label: {
+                HStack {
+                    Image(systemName: isGoalHighlighted ? "eye.slash.fill" : "exclamationmark.triangle.fill")
+                    Text(isGoalHighlighted ? "Clear Bottleneck Highlight" : "Highlight Weak-Prerequisite Bottlenecks")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isGoalHighlighted ? OLNTheme.unexploredSlate : OLNTheme.fragileCoral)
+            .controlSize(.regular)
+
+            if isGoalHighlighted {
+                if appState.bottleneckConceptIDs.isEmpty {
+                    Text("All upstream prerequisites for this concept are mastered and fresh!")
+                        .font(.caption)
+                        .foregroundStyle(OLNTheme.masteredEmerald)
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("ROOT-CAUSE BOTTLENECKS (\(appState.bottleneckConceptIDs.count))")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(OLNTheme.fragileCoral)
+                        ForEach(appState.bottleneckConceptIDs, id: \.self) { bid in
+                            if let bConcept = appState.concepts.first(where: { $0.id == bid }) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(OLNTheme.color(for: bConcept.cachedMasteryState))
+                                        .frame(width: 8, height: 8)
+                                    Text(bConcept.canonicalName)
+                                        .font(.system(size: 12, weight: .medium))
+                                    Spacer()
+                                    Text(OLNTheme.label(for: bConcept.cachedMasteryState))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(OLNTheme.fragileCoral.opacity(0.08))
+                    )
+                }
+            }
+
+            Divider()
+
+            // Quick Actions
+            VStack(spacing: 8) {
+                Button {
+                    Task {
+                        await appState.focusEgoGraph(on: GraphNodeRef(kind: .concept, id: concept.id))
+                    }
+                } label: {
+                    Label("Focus in 2-Hop Ego View", systemImage: "scope")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+
+                if concept.hasStaleAnchors {
+                    Button {
+                        appState.selectedSection = .diffs
+                    } label: {
+                        Label("Inspect Upstream Diff", systemImage: "exclamationmark.triangle")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(OLNTheme.staleIndigo)
+                }
+
+                if concept.dueItemCount > 0 {
+                    Button {
+                        appState.selectedSection = .study
+                        appState.selectedStudyTab = .dailyReview
+                    } label: {
+                        Label("Review Due Cards (\(concept.dueItemCount))", systemImage: "play.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                } else if concept.activeItemCount == 0, let firstSource = appState.sources.first {
+                    Button {
+                        Task {
+                            await appState.draftFlashcards(
+                                sourceID: firstSource.id,
+                                targetCardCount: 4,
+                                conceptID: concept.id
+                            )
+                        }
+                    } label: {
+                        Label("Draft Starter Cards", systemImage: "rectangle.stack.badge.plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+    }
+
+    private func metricBox(_ label: String, _ value: String, _ tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                .foregroundStyle(tint)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(OLNTheme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+        )
+    }
+}
