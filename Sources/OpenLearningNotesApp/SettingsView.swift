@@ -54,6 +54,9 @@ struct SettingsView: View {
                 Task { await appState.refreshProviderHealth() }
             }
         }
+        .onChange(of: appState.providerSelection.directAPIProvider) { _, newValue in
+            selectedAPIProvider = newValue
+        }
     }
 
     // MARK: - Appearance
@@ -108,36 +111,72 @@ struct SettingsView: View {
                     .disabled(appState.isCheckingProviders)
                 }
 
-                HStack(spacing: 12) {
-                    Picker("Provider", selection: Binding(
-                        get: { appState.providerSelection.providerKind },
-                        set: { kind in
-                            Task { await appState.selectProvider(kind: kind) }
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Picker("Provider", selection: Binding(
+                            get: { appState.providerSelection.providerKind },
+                            set: { kind in
+                                Task { await appState.selectProvider(kind: kind) }
+                            }
+                        )) {
+                            Text("Claude Code").tag(ProviderKind.claudeCode)
+                            Text("Antigravity").tag(ProviderKind.antigravity)
+                            Text("Direct API").tag(ProviderKind.directAPI)
                         }
-                    )) {
-                        Text("Claude Code").tag(ProviderKind.claudeCode)
-                        Text("Antigravity").tag(ProviderKind.antigravity)
-                        Text("Direct API").tag(ProviderKind.directAPI)
-                    }
-                    .frame(width: 220)
+                        .frame(width: 210)
 
-                    Picker("Reasoning", selection: Binding(
-                        get: { appState.providerSelection.effort },
-                        set: { effort in
-                            Task {
-                                await appState.selectProvider(
-                                    kind: appState.providerSelection.providerKind,
-                                    effort: effort
-                                )
+                        if appState.providerSelection.providerKind == .directAPI {
+                            Picker("Vendor", selection: Binding(
+                                get: { appState.providerSelection.directAPIProvider },
+                                set: { sub in
+                                    Task {
+                                        await appState.selectProvider(kind: .directAPI, directAPIProvider: sub)
+                                    }
+                                }
+                            )) {
+                                ForEach(DirectAPIProvider.allCases, id: \.self) { sub in
+                                    Text(ModelCatalog.directAPILabel(for: sub)).tag(sub)
+                                }
+                            }
+                            .frame(width: 165)
+                        }
+
+                        Picker("Reasoning", selection: Binding(
+                            get: { appState.providerSelection.effort },
+                            set: { effort in
+                                Task { await appState.selectReasoningEffort(effort) }
+                            }
+                        )) {
+                            ForEach(ReasoningEffort.allCases, id: \.self) { effort in
+                                Text(effort.rawValue.capitalized).tag(effort)
                             }
                         }
-                    )) {
-                        ForEach(ReasoningEffort.allCases, id: \.self) { effort in
-                            Text(effort.rawValue.capitalized).tag(effort)
-                        }
+                        .frame(width: 175)
+                        Spacer()
                     }
-                    .frame(width: 190)
-                    Spacer()
+
+                    let models = appState.availableModelsForCurrentProvider
+                    let activeOption = appState.activeModelOption
+                    let selectableOptions = models.contains(where: { $0.id == activeOption.id })
+                        ? models
+                        : ([activeOption] + models)
+
+                    HStack(spacing: 12) {
+                        Picker("Model", selection: Binding(
+                            get: { activeOption.id },
+                            set: { newID in
+                                let picked = selectableOptions.first(where: { $0.id == newID })
+                                Task { await appState.selectModel(picked?.modelID) }
+                            }
+                        )) {
+                            ForEach(selectableOptions) { option in
+                                Text("\(option.displayName) (\(ModelCatalog.tierLabel(for: option.tier)))")
+                                    .tag(option.id)
+                            }
+                        }
+                        .frame(maxWidth: 360)
+                        Spacer()
+                    }
                 }
                 .controlSize(.small)
 
@@ -172,6 +211,16 @@ struct SettingsView: View {
                         SoftBadge(text: "Active", ink: theme.blueInk, background: theme.blueBg)
                     }
                     Spacer()
+                    let catalogCount = ModelCatalog.models(
+                        for: kind,
+                        directAPIProvider: appState.providerSelection.directAPIProvider,
+                        healths: appState.providerHealths
+                    ).count
+                    if let health, !health.availableModels.isEmpty {
+                        Text("\(catalogCount) models")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.inkTertiary)
+                    }
                     if let version = health?.cliVersion, !version.isEmpty {
                         Text(version)
                             .font(.system(size: 10.5, design: .monospaced))

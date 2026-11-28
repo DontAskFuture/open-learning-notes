@@ -14,7 +14,7 @@ struct QAConversationTurn: Identifiable, Sendable {
     let id: ULID
     let question: String
     let groundingMode: StrictGroundingMode
-    let providerLabel: String
+    var providerLabel: String
     let startedAt: Date
     var groundingRail: [CitationChip]
     var retrievalLatencyMs: Double?
@@ -127,6 +127,10 @@ enum RenameTarget: Identifiable, Equatable {
 @Observable
 final class AppState {
     static let appearanceDefaultsKey = "oln.appearanceMode"
+    static let providerKindDefaultsKey = "oln.selectedProviderKind"
+    static let directAPIProviderDefaultsKey = "oln.selectedDirectAPIProvider"
+    static let reasoningEffortDefaultsKey = "oln.selectedReasoningEffort"
+    static let savedModelsByProviderDefaultsKey = "oln.savedModelsByProvider"
 
     // MARK: Theme & Appearance
 
@@ -202,6 +206,8 @@ final class AppState {
         effort: .low,
         directAPIProvider: .anthropic
     )
+    var savedModelsByProvider: [String: String] = [:]
+    private var hasExplicitSavedProviderPreference: Bool = false
 
     // MARK: Persistent Conversations & Grounded Q&A
 
@@ -358,12 +364,75 @@ final class AppState {
         return parts.isEmpty ? "Ready" : parts.joined(separator: " · ")
     }
 
+    // MARK: Provider & Model Catalog Helpers
+
+    func providerHealth(for kind: ProviderKind) -> ProviderHealth? {
+        providerHealths.first(where: { $0.provider == kind })
+    }
+
+    var activeProviderHealth: ProviderHealth? {
+        providerHealth(for: providerSelection.providerKind)
+    }
+
+    var availableModelsForCurrentProvider: [ModelOption] {
+        ModelCatalog.models(
+            for: providerSelection.providerKind,
+            directAPIProvider: providerSelection.directAPIProvider,
+            healths: providerHealths
+        )
+    }
+
+    var activeModelOption: ModelOption {
+        ModelCatalog.resolvedOption(for: providerSelection, healths: providerHealths)
+    }
+
+    var composerModelPillParts: (providerPrefix: String, modelLabel: String) {
+        ModelCatalog.composerPillParts(for: providerSelection, healths: providerHealths)
+    }
+
     // MARK: Init
 
     init(vaultURL: URL? = nil) {
-        let savedRaw = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
+        let defaults = UserDefaults.standard
+        let savedRaw = defaults.string(forKey: Self.appearanceDefaultsKey)
         self.appearanceMode = savedRaw.flatMap(AppearanceMode.init(rawValue:)) ?? .system
         self.vaultURL = vaultURL ?? Self.resolveLaunchVaultURL()
+
+        let storedModels = defaults.dictionary(forKey: Self.savedModelsByProviderDefaultsKey) as? [String: String] ?? [:]
+        self.savedModelsByProvider = storedModels
+
+        let savedProviderRaw = defaults.string(forKey: Self.providerKindDefaultsKey)
+        let savedDirectRaw = defaults.string(forKey: Self.directAPIProviderDefaultsKey)
+        let savedEffortRaw = defaults.string(forKey: Self.reasoningEffortDefaultsKey)
+        let resolvedProvider = savedProviderRaw.flatMap(ProviderKind.init(rawValue:)) ?? .claudeCode
+        let resolvedDirectAPI = savedDirectRaw.flatMap(DirectAPIProvider.init(rawValue:)) ?? .anthropic
+        let resolvedEffort = savedEffortRaw.flatMap(ReasoningEffort.init(rawValue:)) ?? .low
+        self.hasExplicitSavedProviderPreference = (savedProviderRaw != nil)
+
+        let bucketKey = ModelCatalog.persistenceBucketKey(
+            providerKind: resolvedProvider,
+            directAPIProvider: resolvedDirectAPI
+        )
+        let resolvedModel: String?
+        if let savedToken = storedModels[bucketKey] {
+            resolvedModel = (savedToken == ModelOption.autoSelectionID)
+                ? nil
+                : ModelCatalog.normalizedModelID(savedToken, for: resolvedProvider)
+        } else {
+            resolvedModel = ModelCatalog.defaultModelID(
+                for: resolvedProvider,
+                directAPIProvider: resolvedDirectAPI,
+                healths: []
+            )
+        }
+
+        self.providerSelection = ProviderSelection(
+            providerKind: resolvedProvider,
+            modelID: resolvedModel,
+            effort: resolvedEffort,
+            directAPIProvider: resolvedDirectAPI
+        )
+
         applyCLILaunchArguments()
     }
 
@@ -461,6 +530,12 @@ final class AppState {
             let opened = try OpenLearningCoreEngine.open(vaultURL: targetURL)
             self.engine = opened
             _ = try await opened.seedDemoVaultIfEmpty()
+            await opened.setSelectedProvider(
+                providerKind: providerSelection.providerKind,
+                modelID: providerSelection.modelID,
+                effort: providerSelection.effort,
+                directAPIProvider: providerSelection.directAPIProvider
+            )
             self.providerSelection = await opened.currentProviderSelection()
 
             try await reloadNotebooksAndWorkspace(preferredNotebookID: nil)
@@ -703,7 +778,9 @@ final class AppState {
         activeCitationInspector = nil
 
         if let conv = conversations.first(where: { $0.id == conversationID }) {
-            qaSessionID = conv.providerSessionID
+            let compatibleProvider = conv.providerKind == providerSelection.providerKind
+            let compatibleModel = conv.modelID == providerSelection.modelID || providerSelection.modelID == nil
+            qaSessionID = (compatibleProvider && compatibleModel) ? conv.providerSessionID : nil
         }
 
         do {
@@ -1284,13 +1361,19 @@ final class AppState {
         isDraftingNewChat = false
 
         let provider = providerSelection.providerKind
+        let selectedModelID = providerSelection.modelID
         let effort = providerSelection.effort
+        let directAPI = providerSelection.directAPIProvider
         let mode = qaGroundingMode
         let includeNotes = qaIncludeNotes
         let turn = QAConversationTurn(
             question: prompt,
             groundingMode: mode,
-            providerLabel: OLNTheme.shortLabel(for: provider)
+            providerLabel: ModelCatalog.turnProviderLabel(
+                providerKind: provider,
+                modelID: selectedModelID,
+                directAPIProvider: directAPI
+            )
         )
         qaTurns.append(turn)
         let turnID = turn.id
@@ -1324,7 +1407,7 @@ final class AppState {
                 notebookID: notebookID,
                 question: prompt,
                 providerKind: provider,
-                modelID: self.providerSelection.modelID,
+                modelID: selectedModelID,
                 effort: effort,
                 groundingMode: mode,
                 includeNotes: includeNotes,
@@ -1350,12 +1433,19 @@ final class AppState {
             }
 
             self.isStreamingQA = false
-            // Refresh conversation list & session ID so title, preview, and counts reflect SQLite immediately
+            // Refresh conversation list, session ID & resolved persisted model label immediately
             if let updatedList = try? await engine.listConversations(notebookID: notebookID) {
                 self.conversations = updatedList
-                if let convID = conversationID,
-                   let refreshed = updatedList.first(where: { $0.id == convID }) {
-                    self.qaSessionID = refreshed.providerSessionID
+                if let convID = conversationID {
+                    if let refreshed = updatedList.first(where: { $0.id == convID }) {
+                        self.qaSessionID = refreshed.providerSessionID
+                    }
+                    if let persistedMessages = try? await engine.loadConversationMessages(conversationID: convID),
+                       let lastAssistant = persistedMessages.last(where: { $0.role == .assistant }),
+                       !lastAssistant.providerLabel.isEmpty,
+                       let idx = self.qaTurns.firstIndex(where: { $0.id == turnID }) {
+                        self.qaTurns[idx].providerLabel = lastAssistant.providerLabel
+                    }
                 }
             }
         }
@@ -1390,7 +1480,10 @@ final class AppState {
             qaTurns[idx].verifiedChips = chips
         case .beyondSourcesWarning(let isBeyond):
             qaTurns[idx].isBeyondSources = isBeyond
-        case .warning(_, let message):
+        case .warning(let code, let message):
+            if code == "offline_grounded_fallback" {
+                qaTurns[idx].providerLabel = "Local Grounded Fallback"
+            }
             if !qaTurns[idx].warnings.contains(message) {
                 qaTurns[idx].warnings.append(message)
             }
@@ -1960,23 +2053,196 @@ final class AppState {
         defer { isCheckingProviders = false }
         let healths = await engine.healthCheckProviders()
         self.providerHealths = healths
+
+        // Smart default provider selection on first boot (only if user has not explicitly saved a preference)
+        if !hasExplicitSavedProviderPreference {
+            let currentStatus = healths.first(where: { $0.provider == providerSelection.providerKind })?.status
+            if currentStatus != .healthy,
+               let healthyFallback = ModelCatalog.primaryProviders.first(where: { candidate in
+                   healths.first(where: { $0.provider == candidate })?.status == .healthy
+               })
+            {
+                let fallbackModel = resolveSavedOrDefaultModel(
+                    for: healthyFallback,
+                    directAPIProvider: providerSelection.directAPIProvider,
+                    healths: healths
+                )
+                await applyProviderSelection(
+                    kind: healthyFallback,
+                    modelID: fallbackModel,
+                    effort: providerSelection.effort,
+                    directAPIProvider: providerSelection.directAPIProvider,
+                    persistAsExplicitPreference: false,
+                    refreshHealthAfterSwitch: false
+                )
+                return
+            }
+        }
+
+        // If active provider is Antigravity with no concrete model yet, bind to its live default
+        if providerSelection.providerKind == .antigravity, providerSelection.modelID == nil {
+            let defaultModel = ModelCatalog.defaultModelID(
+                for: .antigravity,
+                directAPIProvider: providerSelection.directAPIProvider,
+                healths: healths
+            )
+            await applyProviderSelection(
+                kind: .antigravity,
+                modelID: defaultModel,
+                effort: providerSelection.effort,
+                directAPIProvider: providerSelection.directAPIProvider,
+                persistAsExplicitPreference: false,
+                refreshHealthAfterSwitch: false
+            )
+        }
     }
 
+    /// Switches provider (and/or Direct API vendor / reasoning effort), restoring the user's last-chosen
+    /// model for that provider and safely resetting any pinned CLI session ID.
     func selectProvider(
         kind: ProviderKind,
-        modelID: String? = nil,
         effort: ReasoningEffort? = nil,
         directAPIProvider: DirectAPIProvider? = nil
     ) async {
-        guard let engine else { return }
-        let resolvedEffort = effort ?? providerSelection.effort
+        let targetDirectAPI = directAPIProvider ?? providerSelection.directAPIProvider
+        let targetEffort = effort ?? providerSelection.effort
+        let directAPIChanged = targetDirectAPI != providerSelection.directAPIProvider
+        let providerChanged = kind != providerSelection.providerKind
+
+        let targetModel: String?
+        if providerChanged || directAPIChanged {
+            targetModel = resolveSavedOrDefaultModel(
+                for: kind,
+                directAPIProvider: targetDirectAPI,
+                healths: providerHealths
+            )
+        } else {
+            targetModel = providerSelection.modelID
+        }
+
+        await applyProviderSelection(
+            kind: kind,
+            modelID: targetModel,
+            effort: targetEffort,
+            directAPIProvider: targetDirectAPI,
+            persistAsExplicitPreference: true,
+            refreshHealthAfterSwitch: directAPIChanged
+        )
+    }
+
+    /// Selects a specific model (including `nil` for `Auto (Default)` on Claude Code), remembering
+    /// the choice per provider and clearing any active CLI session pinned to the previous model.
+    func selectModel(
+        _ modelID: String?,
+        for kind: ProviderKind? = nil,
+        directAPIProvider: DirectAPIProvider? = nil
+    ) async {
+        let targetKind = kind ?? providerSelection.providerKind
+        let targetDirectAPI = directAPIProvider ?? providerSelection.directAPIProvider
+        let normalized = ModelCatalog.normalizedModelID(modelID, for: targetKind)
+        let directAPIChanged = targetDirectAPI != providerSelection.directAPIProvider
+
+        await applyProviderSelection(
+            kind: targetKind,
+            modelID: normalized,
+            effort: providerSelection.effort,
+            directAPIProvider: targetDirectAPI,
+            persistAsExplicitPreference: true,
+            refreshHealthAfterSwitch: directAPIChanged
+        )
+    }
+
+    func selectReasoningEffort(_ effort: ReasoningEffort) async {
+        await applyProviderSelection(
+            kind: providerSelection.providerKind,
+            modelID: providerSelection.modelID,
+            effort: effort,
+            directAPIProvider: providerSelection.directAPIProvider,
+            persistAsExplicitPreference: true,
+            refreshHealthAfterSwitch: false
+        )
+    }
+
+    func toggleFastDeepModel() async {
+        let next = ModelCatalog.nextQuickToggleModel(for: providerSelection, healths: providerHealths)
+        await selectModel(next.modelID)
+        let parts = composerModelPillParts
+        showToast("Model: \(parts.providerPrefix) · \(parts.modelLabel)", style: .info, durationSeconds: 2.0)
+    }
+
+    private func resolveSavedOrDefaultModel(
+        for kind: ProviderKind,
+        directAPIProvider: DirectAPIProvider,
+        healths: [ProviderHealth]
+    ) -> String? {
+        let bucket = ModelCatalog.persistenceBucketKey(providerKind: kind, directAPIProvider: directAPIProvider)
+        if let savedToken = savedModelsByProvider[bucket] {
+            if savedToken == ModelOption.autoSelectionID {
+                return nil
+            }
+            return ModelCatalog.normalizedModelID(savedToken, for: kind)
+        }
+        return ModelCatalog.defaultModelID(for: kind, directAPIProvider: directAPIProvider, healths: healths)
+    }
+
+    private func applyProviderSelection(
+        kind: ProviderKind,
+        modelID: String?,
+        effort: ReasoningEffort,
+        directAPIProvider: DirectAPIProvider,
+        persistAsExplicitPreference: Bool,
+        refreshHealthAfterSwitch: Bool
+    ) async {
+        let previous = providerSelection
+        let normalizedModel = ModelCatalog.normalizedModelID(modelID, for: kind)
+        let modelOrProviderChanged = previous.providerKind != kind
+            || previous.modelID != normalizedModel
+            || (kind == .directAPI && previous.directAPIProvider != directAPIProvider)
+
+        // Session safety: never reuse a CLI session pinned to a different provider or model!
+        if modelOrProviderChanged {
+            qaSessionID = nil
+        }
+
+        if persistAsExplicitPreference {
+            hasExplicitSavedProviderPreference = true
+            let bucket = ModelCatalog.persistenceBucketKey(providerKind: kind, directAPIProvider: directAPIProvider)
+            savedModelsByProvider[bucket] = normalizedModel ?? ModelOption.autoSelectionID
+            persistProviderPreferences(
+                kind: kind,
+                directAPIProvider: directAPIProvider,
+                effort: effort
+            )
+        }
+
+        guard let engine else {
+            self.providerSelection = ProviderSelection(
+                providerKind: kind,
+                modelID: normalizedModel,
+                effort: effort,
+                directAPIProvider: directAPIProvider
+            )
+            return
+        }
+
         await engine.setSelectedProvider(
             providerKind: kind,
-            modelID: modelID ?? providerSelection.modelID,
-            effort: resolvedEffort,
+            modelID: normalizedModel,
+            effort: effort,
             directAPIProvider: directAPIProvider
         )
         self.providerSelection = await engine.currentProviderSelection()
+
+        if modelOrProviderChanged, let convID = selectedConversationID {
+            if let updated = try? await engine.updateConversationModel(
+                conversationID: convID,
+                providerKind: kind,
+                modelID: normalizedModel
+            ), let idx = conversations.firstIndex(where: { $0.id == convID }) {
+                conversations[idx] = updated
+            }
+        }
+
         if let sourceID = selectedSourceID {
             activeSourceTurnEstimate = try? await engine.estimateStudyPackTurns(
                 sourceID: sourceID,
@@ -1984,13 +2250,45 @@ final class AppState {
                 provider: kind
             )
         }
+
+        if refreshHealthAfterSwitch {
+            await refreshProviderHealth()
+        }
+    }
+
+    private func persistProviderPreferences(
+        kind: ProviderKind,
+        directAPIProvider: DirectAPIProvider,
+        effort: ReasoningEffort
+    ) {
+        let defaults = UserDefaults.standard
+        defaults.set(kind.rawValue, forKey: Self.providerKindDefaultsKey)
+        defaults.set(directAPIProvider.rawValue, forKey: Self.directAPIProviderDefaultsKey)
+        defaults.set(effort.rawValue, forKey: Self.reasoningEffortDefaultsKey)
+        defaults.set(savedModelsByProvider, forKey: Self.savedModelsByProviderDefaultsKey)
     }
 
     func saveDirectAPIKey(provider: DirectAPIProvider, apiKey: String) async -> Bool {
         guard let engine else { return false }
         do {
             try await engine.setDirectAPIKey(provider: provider, apiKey: apiKey)
-            self.providerSelection = await engine.currentProviderSelection()
+            if providerSelection.providerKind == .directAPI {
+                let targetModel = resolveSavedOrDefaultModel(
+                    for: .directAPI,
+                    directAPIProvider: provider,
+                    healths: providerHealths
+                )
+                await applyProviderSelection(
+                    kind: .directAPI,
+                    modelID: targetModel,
+                    effort: providerSelection.effort,
+                    directAPIProvider: provider,
+                    persistAsExplicitPreference: hasExplicitSavedProviderPreference,
+                    refreshHealthAfterSwitch: false
+                )
+            } else {
+                self.providerSelection = await engine.currentProviderSelection()
+            }
             await refreshProviderHealth()
             showToast("Saved \(provider.rawValue.uppercased()) key in Keychain.", style: .success)
             return true

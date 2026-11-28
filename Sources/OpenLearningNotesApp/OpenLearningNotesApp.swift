@@ -111,6 +111,11 @@ struct OpenLearningNotesApp: App {
                 }
                 .keyboardShortcut("k", modifiers: .command)
 
+                Button("Toggle Fast / Deep Model") {
+                    Task { await appState.toggleFastDeepModel() }
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
                 Divider()
 
                 ForEach(WorkspaceSection.allCases) { section in

@@ -532,7 +532,11 @@ extension OpenLearningCoreEngine {
                     groundingMode: groundingMode,
                     providerKind: providerKind,
                     modelID: modelID,
-                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: modelID),
+                    providerLabel: Self.providerDisplayLabel(
+                        providerKind: providerKind,
+                        modelID: modelID,
+                        directAPIProvider: providerSelection.directAPIProvider
+                    ),
                     railLatencyMs: railLatencyMs,
                     totalLatencyMs: durationMs,
                     retrievedChips: initialRail,
@@ -654,7 +658,11 @@ extension OpenLearningCoreEngine {
                     groundingMode: groundingMode,
                     providerKind: providerKind,
                     modelID: resolvedActiveModel,
-                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: resolvedActiveModel),
+                    providerLabel: Self.providerDisplayLabel(
+                        providerKind: providerKind,
+                        modelID: resolvedActiveModel,
+                        directAPIProvider: providerSelection.directAPIProvider
+                    ),
                     railLatencyMs: railLatencyMs,
                     totalLatencyMs: elapsedMs,
                     retrievedChips: initialRail,
@@ -711,7 +719,11 @@ extension OpenLearningCoreEngine {
                     groundingMode: groundingMode,
                     providerKind: providerKind,
                     modelID: resolvedActiveModel,
-                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: resolvedActiveModel),
+                    providerLabel: Self.providerDisplayLabel(
+                        providerKind: providerKind,
+                        modelID: resolvedActiveModel,
+                        directAPIProvider: providerSelection.directAPIProvider
+                    ),
                     railLatencyMs: railLatencyMs,
                     totalLatencyMs: elapsedMs,
                     retrievedChips: initialRail,
@@ -795,6 +807,7 @@ extension OpenLearningCoreEngine {
                 providerLabel: Self.providerDisplayLabel(
                     providerKind: providerKind,
                     modelID: modelID,
+                    directAPIProvider: providerSelection.directAPIProvider,
                     isOfflineFallback: true
                 ),
                 railLatencyMs: railLatencyMs,

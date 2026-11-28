@@ -414,7 +414,7 @@ public actor AntigravityAdapter: WarmWorkerInspectable {
             var worker = try await acquireWarmACPWorker(notebookID: request.notebookID, trustMode: request.trustMode)
             let fullSystemPrompt = Self.composeModeASystemPrompt(request.systemPrompt)
             let (baseModel, thoughtLevel) = Self.parseModelAndThoughtLevel(
-                modelID: request.modelID ?? capabilities.defaultFastModelID,
+                modelID: request.modelID,
                 fallbackEffort: request.effort
             )
 
@@ -731,6 +731,8 @@ public actor AntigravityAdapter: WarmWorkerInspectable {
         continuation: AsyncThrowingStream<LLMStreamEvent, Error>.Continuation?
     ) async throws {
         let promptHash = Self.sha256Hex(fullSystemPrompt)
+        var didCreateSession = false
+        var sessionDefaultModel: String?
 
         if worker.currentSessionID == nil || worker.currentSystemPromptHash != promptHash {
             let newID = JSONRPCID.int(worker.nextRequestID)
@@ -789,12 +791,12 @@ public actor AntigravityAdapter: WarmWorkerInspectable {
             worker.currentSystemPromptHash = promptHash
             worker.currentModel = nil
             worker.currentThoughtLevel = nil
-
-            let currentModel = (result["models"] as? [String: Any])?["currentModelId"] as? String
-            continuation?.yield(.sessionInitialized(sessionID: sid, model: currentModel ?? baseModel))
+            didCreateSession = true
+            sessionDefaultModel = (result["models"] as? [String: Any])?["currentModelId"] as? String
         }
 
         guard let sid = worker.currentSessionID else { return }
+        var didUpdateModel = false
 
         // Configure `model` and `thought_level` via separate `session/set_config_option` calls (~1 ms each).
         if worker.currentModel != baseModel {
@@ -825,6 +827,7 @@ public actor AntigravityAdapter: WarmWorkerInspectable {
                 continuation?.yield(.warning(code: "config_option_rejected", message: "model=\(baseModel): \(msg)"))
             } else {
                 worker.currentModel = baseModel
+                didUpdateModel = true
             }
         }
 
@@ -857,6 +860,10 @@ public actor AntigravityAdapter: WarmWorkerInspectable {
             } else {
                 worker.currentThoughtLevel = thoughtLevel
             }
+        }
+
+        if didCreateSession || didUpdateModel {
+            continuation?.yield(.sessionInitialized(sessionID: sid, model: worker.currentModel ?? sessionDefaultModel ?? baseModel))
         }
     }
 

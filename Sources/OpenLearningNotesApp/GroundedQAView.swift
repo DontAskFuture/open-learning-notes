@@ -10,6 +10,8 @@ struct GroundedQAView: View {
     @State private var expandedSourcesTurns: Set<ULID> = []
     @State private var hoveredTurnID: ULID?
     @State private var hoveredConversationID: ULID?
+    @State private var showModelPicker: Bool = false
+    @State private var isHoveringModelToggle: Bool = false
     @FocusState private var composerFocused: Bool
 
     private let starterPrompts: [String] = [
@@ -434,43 +436,71 @@ struct GroundedQAView: View {
 
             // Assistant Response Column
             VStack(alignment: .leading, spacing: 11) {
-                // Single-line expandable retrieved sources disclosure chip right above the answer
-                if !turn.groundingRail.isEmpty {
+                // Single-line expandable retrieved sources disclosure chip + subtle model tag right above the answer
+                let turnModelTag = ModelCatalog.compactTurnBadgeLabel(from: turn.providerLabel)
+                if !turn.groundingRail.isEmpty || turnModelTag != nil {
                     VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                if isSourcesExpanded {
-                                    expandedSourcesTurns.remove(turn.id)
-                                } else {
-                                    expandedSourcesTurns.insert(turn.id)
+                        HStack(spacing: 8) {
+                            if !turn.groundingRail.isEmpty {
+                                Button {
+                                    withAnimation(.easeOut(duration: 0.16)) {
+                                        if isSourcesExpanded {
+                                            expandedSourcesTurns.remove(turn.id)
+                                        } else {
+                                            expandedSourcesTurns.insert(turn.id)
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                            .foregroundStyle(theme.accent)
+                                        Text(sourcesDisclosureLabel(for: turn))
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(theme.inkSecondary)
+                                        Image(systemName: isSourcesExpanded ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 9, weight: .semibold))
+                                            .foregroundStyle(theme.inkTertiary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(theme.card)
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(theme.border, lineWidth: 0.75)
+                                    )
                                 }
+                                .buttonStyle(.plain)
                             }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "doc.text")
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundStyle(theme.accent)
-                                Text(sourcesDisclosureLabel(for: turn))
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(theme.inkSecondary)
-                                Image(systemName: isSourcesExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(theme.inkTertiary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(theme.card)
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(theme.border, lineWidth: 0.75)
-                            )
-                        }
-                        .buttonStyle(.plain)
 
-                        if isSourcesExpanded {
+                            if let turnModelTag {
+                                HStack(spacing: 4.5) {
+                                    Image(systemName: "sparkles")
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(theme.inkTertiary)
+                                    Text(turnModelTag)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(theme.inkTertiary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.cardMuted.opacity(0.65))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(theme.border.opacity(0.75), lineWidth: 0.65)
+                                )
+                                .help(turn.providerLabel)
+                            }
+                        }
+
+                        if isSourcesExpanded && !turn.groundingRail.isEmpty {
                             ScrollView(.horizontal, showsIndicators: false) {
                                 HStack(spacing: 8) {
                                     ForEach(turn.groundingRail, id: \.chunkID) { chip in
@@ -760,54 +790,8 @@ struct GroundedQAView: View {
             }
 
             HStack(spacing: 8) {
-                // Inline Provider Menu + Compact Mode A Shield Popover
-                Menu {
-                    Section("Model Provider") {
-                        ForEach([ProviderKind.claudeCode, .antigravity, .directAPI], id: \.self) { kind in
-                            Button {
-                                Task { await appState.selectProvider(kind: kind) }
-                            } label: {
-                                HStack {
-                                    Text(OLNTheme.label(for: kind))
-                                    if appState.providerSelection.providerKind == kind {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Section("Reasoning") {
-                        ForEach(ReasoningEffort.allCases, id: \.self) { effort in
-                            Button {
-                                Task {
-                                    await appState.selectProvider(
-                                        kind: appState.providerSelection.providerKind,
-                                        effort: effort
-                                    )
-                                }
-                            } label: {
-                                HStack {
-                                    Text(effort.rawValue.capitalized)
-                                    if appState.providerSelection.effort == effort {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Text(OLNTheme.shortLabel(for: appState.providerSelection.providerKind))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.inkSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(theme.cardMuted)
-                        )
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
+                // Unified Provider + Model + Reasoning Effort Toggle Popover
+                composerModelToggleButton(theme: theme)
 
                 ModeAShieldIconButton()
 
@@ -908,6 +892,91 @@ struct GroundedQAView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(composerFocused ? theme.accent.opacity(0.55) : theme.borderStrong, lineWidth: 0.9)
         )
+    }
+
+    private func composerModelToggleButton(theme: ThemePalette) -> some View {
+        let parts = appState.composerModelPillParts
+        let status = appState.activeProviderHealth?.status ?? .unavailable
+        let statusDot = appState.activeProviderHealth != nil
+            ? theme.healthColors(for: status).dot
+            : OLNTheme.unexploredSlate
+        let effort = appState.providerSelection.effort
+        let showEffortBadge = effort != .low && appState.providerSelection.providerKind != .directAPI
+
+        return Button {
+            showModelPicker.toggle()
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(statusDot)
+                    .frame(width: 6.5, height: 6.5)
+                    .fixedSize()
+
+                Text(parts.providerPrefix)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
+                    .lineLimit(1)
+                    .fixedSize()
+
+                Text("·")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(theme.inkTertiary)
+                    .fixedSize()
+
+                Text(parts.modelLabel)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if showEffortBadge {
+                    Text(effortShortLabel(effort))
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 4.5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.accentSoft)
+                        )
+                        .fixedSize()
+                }
+
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(theme.inkTertiary)
+                    .fixedSize()
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(showModelPicker ? theme.selectedRow : (isHoveringModelToggle ? theme.hoverRow : theme.cardMuted))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(showModelPicker ? theme.accent.opacity(0.55) : theme.border, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: false, vertical: true)
+        .onHover { hovering in
+            isHoveringModelToggle = hovering
+        }
+        .help("\(parts.providerPrefix) · \(appState.activeModelOption.displayName) · Effort: \(effort.rawValue.capitalized) (⇧⌘M to toggle Fast/Deep)")
+        .popover(isPresented: $showModelPicker, arrowEdge: .top) {
+            ChatModelPickerPopover(appState: appState, isPresented: $showModelPicker)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
+        }
+    }
+
+    private func effortShortLabel(_ effort: ReasoningEffort) -> String {
+        switch effort {
+        case .low: return "Low"
+        case .medium: return "Med"
+        case .high: return "High"
+        case .max: return "Max"
+        }
     }
 
     // MARK: - Inline [C#] -> Compact [1], [2] Interactive Citation Rendering
@@ -1177,6 +1246,396 @@ struct GroundedQAView: View {
             .replacingOccurrences(of: "`", with: "")
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "# ", with: "")
+    }
+}
+
+// MARK: - Chat Composer Model Picker Popover
+
+private struct ChatModelPickerPopover: View {
+    @Bindable var appState: AppState
+    @Binding var isPresented: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var searchQuery: String = ""
+    @State private var hoveredModelID: String?
+
+    var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+        let allModels = appState.availableModelsForCurrentProvider
+        let filteredModels = filterModels(allModels)
+        let activeOption = appState.activeModelOption
+        let currentProvider = appState.providerSelection.providerKind
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let shouldGroup = trimmedQuery.isEmpty && allModels.count > 8
+        let recommendedModels = filteredModels.filter(\.isRecommended)
+        let otherModels = filteredModels.filter { !$0.isRecommended }
+
+        VStack(alignment: .leading, spacing: 0) {
+            // 1. Provider Switcher Tabs with Live Status Dots
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 3) {
+                    ForEach(ModelCatalog.primaryProviders, id: \.self) { kind in
+                        providerTabButton(kind: kind, theme: theme)
+                    }
+                }
+                .padding(3)
+                .background(
+                    RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+                        .fill(theme.cardMuted)
+                )
+
+                // Sub-provider switcher for Direct API (Anthropic / OpenAI / Gemini)
+                if currentProvider == .directAPI {
+                    HStack(spacing: 4) {
+                        ForEach(DirectAPIProvider.allCases, id: \.self) { sub in
+                            let isSelected = appState.providerSelection.directAPIProvider == sub
+                            Button {
+                                searchQuery = ""
+                                Task {
+                                    await appState.selectProvider(kind: .directAPI, directAPIProvider: sub)
+                                }
+                            } label: {
+                                Text(ModelCatalog.directAPILabel(for: sub))
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 4.5)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(isSelected ? theme.card : Color.clear)
+                                            .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(theme.cardMuted.opacity(0.75))
+                    )
+                }
+
+                // Quick search input when the active provider exposes > 6 models
+                if allModels.count > 6 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.inkTertiary)
+                        TextField("Filter \(allModels.count) models…", text: $searchQuery)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.inkPrimary)
+                        if !searchQuery.isEmpty {
+                            Button {
+                                searchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(theme.inkTertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .fill(theme.cardMuted.opacity(0.8))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                            .strokeBorder(theme.border, lineWidth: 0.7)
+                    )
+                }
+            }
+            .padding(12)
+
+            Divider()
+                .overlay(theme.border)
+
+            // 2. Models List (Grouped cleanly into Recommended / All Available when > 8 models)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if filteredModels.isEmpty {
+                        Text("No matching models")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.inkTertiary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 18)
+                    } else if shouldGroup && !recommendedModels.isEmpty && !otherModels.isEmpty {
+                        modelSection(
+                            title: "RECOMMENDED",
+                            options: recommendedModels,
+                            activeID: activeOption.id,
+                            theme: theme
+                        )
+                        modelSection(
+                            title: "ALL AVAILABLE",
+                            options: otherModels,
+                            activeID: activeOption.id,
+                            theme: theme
+                        )
+                    } else {
+                        modelSection(
+                            title: "MODELS",
+                            options: filteredModels,
+                            activeID: activeOption.id,
+                            theme: theme
+                        )
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 10)
+            }
+            .frame(maxHeight: 248)
+
+            Divider()
+                .overlay(theme.border)
+
+            // 3. Reasoning Effort Selector
+            VStack(alignment: .leading, spacing: 7) {
+                HStack {
+                    Text("REASONING EFFORT")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.inkTertiary)
+                        .tracking(0.55)
+                    Spacer()
+                    if currentProvider == .directAPI {
+                        Text("CLI providers")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.inkTertiary)
+                    }
+                }
+
+                HStack(spacing: 3) {
+                    ForEach(ReasoningEffort.allCases, id: \.self) { effort in
+                        let isSelected = appState.providerSelection.effort == effort
+                        Button {
+                            Task { await appState.selectReasoningEffort(effort) }
+                        } label: {
+                            Text(effort.rawValue.capitalized)
+                                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isSelected ? theme.card : Color.clear)
+                                        .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .fill(theme.cardMuted)
+                )
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+
+            Divider()
+                .overlay(theme.border)
+
+            // 4. Compact Status & Utility Footer
+            popoverFooter(allModelsCount: allModels.count, theme: theme)
+        }
+        .frame(width: 332)
+        .background(theme.card)
+    }
+
+    private func providerTabButton(kind: ProviderKind, theme: ThemePalette) -> some View {
+        let isSelected = appState.providerSelection.providerKind == kind
+        let health = appState.providerHealth(for: kind)
+        let dotColor = health.map { theme.healthColors(for: $0.status).dot } ?? OLNTheme.unexploredSlate
+
+        return Button {
+            searchQuery = ""
+            Task { await appState.selectProvider(kind: kind) }
+        } label: {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+                Text(compactProviderTabLabel(for: kind))
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5.5)
+            .padding(.horizontal, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(isSelected ? theme.card : Color.clear)
+                    .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(providerTabTooltip(for: kind, health: health))
+    }
+
+    private func modelSection(
+        title: String,
+        options: [ModelOption],
+        activeID: String,
+        theme: ThemePalette
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .semibold))
+                .foregroundStyle(theme.inkTertiary)
+                .tracking(0.55)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
+
+            ForEach(options) { option in
+                modelRow(option: option, isSelected: option.id == activeID, theme: theme)
+            }
+        }
+    }
+
+    private func modelRow(option: ModelOption, isSelected: Bool, theme: ThemePalette) -> some View {
+        let isHovered = hoveredModelID == option.id
+
+        return Button {
+            Task { await appState.selectModel(option.modelID) }
+            isPresented = false
+        } label: {
+            HStack(spacing: 8) {
+                Text(option.displayName)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(theme.inkPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                Text(ModelCatalog.tierLabel(for: option.tier))
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundStyle(theme.inkTertiary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.cardMuted.opacity(0.85))
+                    )
+
+                Image(systemName: "checkmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1.0 : 0.0)
+                    .frame(width: 13)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? theme.selectedRow : (isHovered ? theme.hoverRow : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredModelID = hovering ? option.id : (hoveredModelID == option.id ? nil : hoveredModelID)
+        }
+    }
+
+    private func popoverFooter(allModelsCount: Int, theme: ThemePalette) -> some View {
+        let health = appState.activeProviderHealth
+        let status = health?.status ?? .unavailable
+        let statusColors = theme.healthColors(for: status)
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(health != nil ? statusColors.dot : OLNTheme.unexploredSlate)
+                    .frame(width: 6, height: 6)
+
+                if appState.isCheckingProviders {
+                    Text("Checking…")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.inkTertiary)
+                } else if status == .healthy {
+                    Text("Ready · \(allModelsCount) model\(allModelsCount == 1 ? "" : "s")")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(theme.emeraldInk)
+                        .lineLimit(1)
+                } else {
+                    Text(OLNTheme.label(for: status))
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(statusColors.ink)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if status != .healthy && !appState.isCheckingProviders {
+                Button("Configure…") {
+                    isPresented = false
+                    appState.showSettingsSheet = true
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(theme.accent)
+            } else {
+                HStack(spacing: 4) {
+                    Text("Fast/Deep")
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.inkTertiary)
+                    KeycapBadge("⇧⌘M")
+                }
+            }
+
+            Button {
+                Task { await appState.refreshProviderHealth() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
+                    .frame(width: 20, height: 20)
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isCheckingProviders)
+            .help("Refresh available models & provider status")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8.5)
+        .background(theme.rail)
+    }
+
+    private func filterModels(_ options: [ModelOption]) -> [ModelOption] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !query.isEmpty else { return options }
+        return options.filter { option in
+            option.displayName.lowercased().contains(query)
+                || (option.modelID?.lowercased().contains(query) ?? false)
+                || ModelCatalog.tierLabel(for: option.tier).lowercased().contains(query)
+        }
+    }
+
+    private func compactProviderTabLabel(for kind: ProviderKind) -> String {
+        switch kind {
+        case .claudeCode: return "Claude Code"
+        case .antigravity: return "Antigravity"
+        case .directAPI: return "Direct API"
+        default: return OLNTheme.shortLabel(for: kind)
+        }
+    }
+
+    private func providerTabTooltip(for kind: ProviderKind, health: ProviderHealth?) -> String {
+        let name = OLNTheme.label(for: kind)
+        guard let health else { return name }
+        let status = OLNTheme.label(for: health.status)
+        if let account = health.loggedInAccount, !account.isEmpty {
+            return "\(name) — \(status) (\(account))"
+        }
+        return "\(name) — \(status)"
     }
 }
 

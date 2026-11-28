@@ -251,10 +251,18 @@ struct AntigravityAdapterTests {
         #expect(completedUsage?.cacheReadTokens == 8386)
         #expect(completedUsage?.inputTokens == 2288)
 
+        let initializedModel = events.compactMap { ev -> String? in
+            if case .sessionInitialized(_, let model) = ev { return model }
+            return nil
+        }.last
+        #expect(initializedModel == "gemini-3.8-flash")
+
         let auditData = try Data(contentsOf: auditLog)
         let auditObj = try #require(try JSONSerialization.jsonObject(with: auditData) as? [String: Any])
         let methods = auditObj["methods"] as? [String] ?? []
         #expect(methods == ["initialize", "session/new", "session/set_config_option", "session/set_config_option", "session/prompt"])
+        let configCalls = auditObj["config_calls"] as? [[String]] ?? []
+        #expect(configCalls == [["model", "gemini-3.8-flash"], ["thought_level", "low"]])
 
         await adapter.shutdown()
     }

@@ -1179,4 +1179,145 @@ struct CoreEngineIntegrationTests {
         let detachedAfterDelete = try #require(try await reopenedEngine.fetchNotebook(id: nbA.id))
         #expect(detachedAfterDelete.projectID == nil)
     }
+
+    // MARK: - 9. Per-Turn Model Switching, Session Safety & Conversation Model Persistence
+
+    @Test("Model toggle in chat passes exact modelID into TurnRequest, resets stale CLI session on switch, and persists model & per-turn providerLabel")
+    func chatModelTogglePersistenceAndSessionSafety() async throws {
+        let harness = try TestEngineHarness.make()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+
+        // Register a second mock provider (.antigravity) alongside .claudeCode
+        let antigravityAdapter = MockCoreLLMAdapter(kind: .antigravity)
+        await engine.orchestrator.register(adapter: antigravityAdapter, for: .antigravity)
+
+        let nbDTO = try await engine.createNotebook(CreateNotebookRequestDTO(title: "Model Toggle Test"))
+        let source = try await engine.pinMarkdownSource(
+            notebookID: nbDTO.id,
+            title: "Actors & WAL Notes",
+            markdown: """
+            # Concurrency & Storage
+
+            ## Actor Reentrancy
+
+            Swift actors guarantee mutual exclusion for synchronous code while remaining reentrant across await suspension points.
+
+            ## Write-Ahead Logging
+
+            SQLite WAL mode appends page updates sequentially so readers never block writers.
+            """
+        )
+
+        let conv = try await engine.createConversation(
+            notebookID: nbDTO.id,
+            title: "Multi-Model Thread",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [source.id]
+        )
+
+        // Turn 1: Claude Code + explicit `sonnet`
+        await engine.setSelectedProvider(providerKind: .claudeCode, modelID: "sonnet", effort: .low)
+        await harness.llmAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "claude-sess-sonnet-1", model: "sonnet"),
+            .textDelta("Actors are reentrant across await [C1]."),
+            .completed(sessionID: "claude-sess-sonnet-1", usage: TokenUsage(inputTokens: 100, outputTokens: 20), durationMs: 11)
+        ])
+        for try await _ in engine.askGroundedQuestion(
+            notebookID: nbDTO.id,
+            question: "Are actors reentrant across await?",
+            providerKind: .claudeCode,
+            modelID: "sonnet",
+            effort: .low,
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [source.id],
+            conversationID: conv.id
+        ) {}
+
+        let req1 = try #require(await harness.llmAdapter.lastStreamRequest)
+        #expect(req1.modelID == "sonnet")
+        #expect(req1.effort == .low)
+        #expect(req1.sessionID == nil)
+
+        let convAfter1 = try #require(try await engine.fetchConversation(id: conv.id))
+        #expect(convAfter1.providerKind == .claudeCode)
+        #expect(convAfter1.modelID == "sonnet")
+        #expect(convAfter1.providerSessionID == "claude-sess-sonnet-1")
+
+        // Turn 2: Switch model on same provider to `opus` with `.high` effort -> MUST NOT reuse sonnet session!
+        await engine.setSelectedProvider(providerKind: .claudeCode, modelID: "opus", effort: .high)
+        await harness.llmAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "claude-sess-opus-2", model: "opus"),
+            .textDelta("Yes, callers must re-check invariants after await [C1]."),
+            .completed(sessionID: "claude-sess-opus-2", usage: TokenUsage(inputTokens: 120, outputTokens: 25), durationMs: 18)
+        ])
+        for try await _ in engine.askGroundedQuestion(
+            notebookID: nbDTO.id,
+            question: "What should callers re-check after await?",
+            providerKind: .claudeCode,
+            modelID: "opus",
+            effort: .high,
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [source.id],
+            sessionID: nil,
+            conversationID: conv.id
+        ) {}
+
+        let req2 = try #require(await harness.llmAdapter.lastStreamRequest)
+        #expect(req2.modelID == "opus")
+        #expect(req2.effort == .high)
+        #expect(req2.sessionID == nil) // Stale sonnet session cleared automatically!
+
+        let convAfter2 = try #require(try await engine.fetchConversation(id: conv.id))
+        #expect(convAfter2.providerKind == .claudeCode)
+        #expect(convAfter2.modelID == "opus")
+        #expect(convAfter2.providerSessionID == "claude-sess-opus-2")
+
+        // Turn 3: Switch provider to `.antigravity` + `gemini-3.8-flash` -> clears Claude session & routes to Antigravity!
+        let preSwitched = try await engine.updateConversationModel(
+            conversationID: conv.id,
+            providerKind: .antigravity,
+            modelID: "gemini-3.8-flash"
+        )
+        #expect(preSwitched.providerKind == .antigravity)
+        #expect(preSwitched.modelID == "gemini-3.8-flash")
+        #expect(preSwitched.providerSessionID == nil)
+
+        await engine.setSelectedProvider(providerKind: .antigravity, modelID: "gemini-3.8-flash", effort: .medium)
+        await antigravityAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "agy-sess-flash-3", model: "gemini-3.8-flash"),
+            .textDelta("SQLite WAL mode appends updates sequentially so readers never block writers [C1]."),
+            .completed(sessionID: "agy-sess-flash-3", usage: TokenUsage(inputTokens: 90, outputTokens: 18), durationMs: 9)
+        ])
+        for try await _ in engine.askGroundedQuestion(
+            notebookID: nbDTO.id,
+            question: "How does SQLite WAL mode avoid blocking readers?",
+            providerKind: .antigravity,
+            modelID: "gemini-3.8-flash",
+            effort: .medium,
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [source.id],
+            sessionID: nil,
+            conversationID: conv.id
+        ) {}
+
+        let req3 = try #require(await antigravityAdapter.lastStreamRequest)
+        #expect(req3.modelID == "gemini-3.8-flash")
+        #expect(req3.effort == .medium)
+        #expect(req3.sessionID == nil)
+
+        // Verify persisted Conversation and distinct per-turn providerLabels survive reload!
+        let persistedConv = try #require(try await engine.fetchConversation(id: conv.id))
+        #expect(persistedConv.providerKind == .antigravity)
+        #expect(persistedConv.modelID == "gemini-3.8-flash")
+        #expect(persistedConv.providerSessionID == "agy-sess-flash-3")
+
+        let persistedMessages = try await engine.loadConversationMessages(conversationID: conv.id)
+        let assistantLabels = persistedMessages.filter { $0.role == .assistant }.map(\.providerLabel)
+        #expect(assistantLabels == [
+            "Claude Code · sonnet",
+            "Claude Code · opus",
+            "Antigravity · gemini-3.8-flash"
+        ])
+    }
 }

@@ -1,5 +1,6 @@
 import CoreModels
 import Foundation
+import LLMBackends
 
 extension OpenLearningCoreEngine {
     // MARK: - Projects CRUD & Notebook Assignment
@@ -224,6 +225,26 @@ extension OpenLearningCoreEngine {
         return conversation
     }
 
+    /// Updates a persisted conversation's active provider/model and clears any pinned CLI session ID
+    /// when switching models or providers so the next turn never reuses an incompatible session.
+    @discardableResult
+    public func updateConversationModel(
+        conversationID: ULID,
+        providerKind: ProviderKind,
+        modelID: String?
+    ) async throws -> Conversation {
+        var conversation = try await requireConversation(id: conversationID)
+        let normalizedModel = modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = (normalizedModel?.isEmpty == false) ? normalizedModel : nil
+        if conversation.providerKind != providerKind || conversation.modelID != cleanModel {
+            conversation.providerSessionID = nil
+        }
+        conversation.providerKind = providerKind
+        conversation.modelID = cleanModel
+        try await knowledgeStore.updateConversation(conversation)
+        return conversation
+    }
+
     public func deleteConversation(conversationID: ULID) async throws {
         try await knowledgeStore.deleteConversation(id: conversationID)
     }
@@ -288,10 +309,20 @@ extension OpenLearningCoreEngine {
             conversation.lastMessagePreview = Self.conversationPreview(from: prompt)
         }
 
+        let normalizedModel = modelID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanModel = (normalizedModel?.isEmpty == false) ? normalizedModel : nil
+        let providerChanged = conversation.providerKind != providerKind
+        let modelChanged = cleanModel != nil && conversation.modelID != nil && conversation.modelID != cleanModel
+        if providerChanged || modelChanged {
+            conversation.providerSessionID = nil
+        }
+
         conversation.groundingMode = groundingMode
         conversation.providerKind = providerKind
-        if let modelID, !modelID.isEmpty {
-            conversation.modelID = modelID
+        if providerChanged {
+            conversation.modelID = cleanModel
+        } else if let cleanModel {
+            conversation.modelID = cleanModel
         }
         if let selectedSourceIDs {
             conversation.selectedSourceIDs = selectedSourceIDs
@@ -391,6 +422,7 @@ extension OpenLearningCoreEngine {
     static func providerDisplayLabel(
         providerKind: ProviderKind,
         modelID: String?,
+        directAPIProvider: DirectAPIProvider? = nil,
         isOfflineFallback: Bool = false
     ) -> String {
         if isOfflineFallback {
@@ -403,7 +435,12 @@ extension OpenLearningCoreEngine {
         case .antigravity:
             baseName = "Antigravity"
         case .directAPI:
-            baseName = "Direct API"
+            switch directAPIProvider {
+            case .anthropic: baseName = "Anthropic"
+            case .openAI: baseName = "OpenAI"
+            case .gemini: baseName = "Gemini"
+            case nil: baseName = "Direct API"
+            }
         case .codex:
             baseName = "Codex"
         case .acpGeneric:

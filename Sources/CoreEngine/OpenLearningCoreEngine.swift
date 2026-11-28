@@ -727,8 +727,17 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         requestedModelID: String?
     ) async -> (provider: ProviderKind, modelID: String?) {
         let preferred = requestedProvider ?? providerSelection.providerKind
+        let effectiveModel: String?
+        if let requestedModelID, !requestedModelID.isEmpty {
+            effectiveModel = requestedModelID
+        } else if requestedProvider == nil || requestedProvider == providerSelection.providerKind {
+            effectiveModel = providerSelection.modelID
+        } else {
+            effectiveModel = nil
+        }
+
         if await orchestrator.adapter(for: preferred) != nil {
-            return (preferred, requestedModelID ?? providerSelection.modelID)
+            return (preferred, effectiveModel)
         }
         // Fallback to any registered adapter in deterministic priority order
         for candidate in [ProviderKind.claudeCode, .antigravity, .directAPI, .codex, .acpGeneric, .localMLX] {
@@ -736,7 +745,7 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
                 return (candidate, requestedModelID)
             }
         }
-        return (preferred, requestedModelID ?? providerSelection.modelID)
+        return (preferred, effectiveModel)
     }
 
     static func isProviderUnconfiguredError(_ error: Error) -> Bool {
