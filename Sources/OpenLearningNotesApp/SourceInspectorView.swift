@@ -104,16 +104,39 @@ struct HighlightedMarkdownPassageView: View {
     }
 
     private func attributedBody(_ text: String, theme: ThemePalette) -> AttributedString {
-        var attributed = AttributedString(text)
+        let lines = text.components(separatedBy: "\n")
+        var attributed = AttributedString()
+        for (idx, line) in lines.enumerated() {
+            if idx > 0 {
+                attributed.append(AttributedString("\n"))
+            }
+            let safeLine = balanceUnclosedBackticks(line)
+            if let parsed = try? AttributedString(
+                markdown: safeLine,
+                options: AttributedString.MarkdownParsingOptions(
+                    interpretedSyntax: .inlineOnlyPreservingWhitespace
+                )
+            ) {
+                attributed.append(parsed)
+            } else {
+                attributed.append(AttributedString(safeLine))
+            }
+        }
+
         guard let rawQuote = highlightQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawQuote.isEmpty else {
             return attributed
         }
 
+        let strippedQuote = rawQuote
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
         let candidates = [
             rawQuote,
+            strippedQuote,
             rawQuote.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
-            String(rawQuote.prefix(90))
+            strippedQuote.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+            String(strippedQuote.prefix(90))
         ].filter { $0.count >= 12 }
 
         for needle in candidates {
@@ -126,6 +149,16 @@ struct HighlightedMarkdownPassageView: View {
             }
         }
         return attributed
+    }
+
+    private func balanceUnclosedBackticks(_ text: String) -> String {
+        let count = text.reduce(0) { $0 + ($1 == "`" ? 1 : 0) }
+        guard count % 2 == 1, let lastTick = text.lastIndex(of: "`") else {
+            return text
+        }
+        var copy = text
+        copy.remove(at: lastTick)
+        return copy
     }
 
     private func parseBlocks() -> [SectionBlock] {

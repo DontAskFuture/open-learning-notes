@@ -256,52 +256,46 @@ struct GroundedQAView: View {
             Divider()
                 .overlay(theme.border)
 
-            ZStack(alignment: .bottom) {
-                if appState.qaTurns.isEmpty {
-                    emptyWelcomeState(theme: theme)
-                } else {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 28) {
-                                ForEach(appState.qaTurns) { turn in
-                                    qaTurnView(turn, theme: theme)
-                                        .id(turn.id)
-                                }
+            if appState.qaTurns.isEmpty {
+                emptyWelcomeState(theme: theme)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 26) {
+                            ForEach(appState.qaTurns) { turn in
+                                qaTurnView(turn, theme: theme)
+                                    .id(turn.id)
                             }
-                            .padding(.horizontal, 28)
-                            .padding(.top, 24)
-                            .padding(.bottom, 152)
-                            .frame(maxWidth: 740, alignment: .leading)
-                            .frame(maxWidth: .infinity)
+
+                            Color.clear
+                                .frame(height: 1)
+                                .id("chat-bottom-anchor")
                         }
-                        .onChange(of: appState.qaTurns.count) { _, _ in
-                            if let lastID = appState.qaTurns.last?.id {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    proxy.scrollTo(lastID, anchor: .bottom)
-                                }
-                            }
+                        .padding(.horizontal, 28)
+                        .padding(.top, 20)
+                        .padding(.bottom, 20)
+                        .frame(maxWidth: 740, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .onChange(of: appState.qaTurns.count) { _, _ in
+                        scrollToBottom(proxy: proxy)
+                    }
+                    .onChange(of: appState.isStreamingQA) { _, isStreaming in
+                        if !isStreaming {
+                            scrollToBottom(proxy: proxy)
                         }
                     }
                 }
-
-                // Floating Rounded Composer Card
-                VStack(spacing: 0) {
-                    LinearGradient(
-                        colors: [theme.canvas.opacity(0.0), theme.canvas.opacity(0.92), theme.canvas],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 22)
-                    .allowsHitTesting(false)
-
-                    composerCard(theme: theme)
-                        .padding(.horizontal, 24)
-                        .padding(.bottom, 16)
-                        .frame(maxWidth: 788)
-                        .frame(maxWidth: .infinity)
-                        .background(theme.canvas)
-                }
             }
+
+            // Floating Rounded Composer Card (never overlaps scroll content)
+            composerCard(theme: theme)
+                .padding(.horizontal, 24)
+                .padding(.top, 8)
+                .padding(.bottom, 16)
+                .frame(maxWidth: 788)
+                .frame(maxWidth: .infinity)
+                .background(theme.canvas)
         }
     }
 
@@ -404,7 +398,7 @@ struct GroundedQAView: View {
             }
             .padding(.horizontal, 28)
             .padding(.top, 64)
-            .padding(.bottom, 152)
+            .padding(.bottom, 28)
             .frame(maxWidth: 740, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
@@ -543,76 +537,87 @@ struct GroundedQAView: View {
                     }
                     .padding(.vertical, 4)
                 } else {
-                    Text(renderInteractiveAnswer(turn.answerText, chipLookup: chipLookup, theme: theme))
-                        .font(.system(size: 14.5))
-                        .foregroundStyle(theme.inkPrimary)
-                        .lineSpacing(6)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .environment(\.openURL, OpenURLAction { url in
-                            if url.scheme == "oln-cite", let key = url.host,
-                               let chip = chipLookup[key.uppercased()] {
-                                Task { await appState.inspectCitation(chip: chip) }
-                                return .handled
-                            }
-                            return .systemAction
-                        })
+                    renderStructuredAnswer(turn.answerText, chipLookup: chipLookup, theme: theme)
                 }
 
                 // Compact Cited Sources Row + Subtle Hover Actions
                 let citedChips = turn.verifiedChips.isEmpty ? Array(turn.groundingRail.prefix(3)) : turn.verifiedChips
                 if !turn.isStreaming && !turn.answerText.isEmpty {
-                    HStack(alignment: .center, spacing: 8) {
-                        if !citedChips.isEmpty {
-                            HStack(spacing: 6) {
+                    if citedChips.count <= 2 {
+                        HStack(alignment: .center, spacing: 8) {
+                            if !citedChips.isEmpty {
+                                HStack(spacing: 6) {
+                                    ForEach(citedChips, id: \.chunkID) { chip in
+                                        citationChipPill(chip, theme: theme)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            turnActionsRow(turn: turn, isHovered: isHovered, theme: theme)
+                        }
+                        .padding(.top, 4)
+                    } else {
+                        VStack(alignment: .leading, spacing: 8) {
+                            FlowLayout(spacing: 6) {
                                 ForEach(citedChips, id: \.chunkID) { chip in
                                     citationChipPill(chip, theme: theme)
                                 }
                             }
-                        }
-
-                        Spacer(minLength: 8)
-
-                        // Subtle actions (crisp on hover, whisper-quiet otherwise)
-                        HStack(spacing: 4) {
-                            if let primary = (turn.verifiedChips.first ?? turn.groundingRail.first),
-                               primary.trustTier != .userNote {
-                                subtleActionButton("Save to Note", icon: "square.and.pencil", theme: theme) {
-                                    Task {
-                                        await appState.clipToNote(
-                                            sourceID: primary.sourceID,
-                                            quote: primary.verbatimExcerpt,
-                                            headingPath: primary.headingPath,
-                                            newNoteTitle: String(turn.question.prefix(52))
-                                        )
-                                    }
-                                }
-
-                                subtleActionButton("Draft Cards", icon: "rectangle.stack.badge.plus", theme: theme) {
-                                    Task {
-                                        await appState.draftFlashcards(
-                                            sourceID: primary.sourceID,
-                                            targetCardCount: 5
-                                        )
-                                    }
-                                }
-                                .disabled(appState.isDraftingCards)
-                            }
-
-                            subtleActionButton("Copy", icon: "doc.on.doc", theme: theme) {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(turn.answerText, forType: .string)
-                                appState.showToast("Copied response.", style: .info)
+                            HStack {
+                                turnActionsRow(turn: turn, isHovered: isHovered, theme: theme)
+                                Spacer()
                             }
                         }
-                        .opacity(isHovered ? 1.0 : 0.58)
-                        .animation(.easeOut(duration: 0.14), value: isHovered)
+                        .padding(.top, 4)
                     }
-                    .padding(.top, 4)
                 }
             }
             .onHover { hovering in
                 hoveredTurnID = hovering ? turn.id : (hoveredTurnID == turn.id ? nil : hoveredTurnID)
+            }
+        }
+    }
+
+    private func turnActionsRow(turn: QAConversationTurn, isHovered: Bool, theme: ThemePalette) -> some View {
+        HStack(spacing: 4) {
+            if let primary = (turn.verifiedChips.first ?? turn.groundingRail.first),
+               primary.trustTier != .userNote {
+                subtleActionButton("Save to Note", icon: "square.and.pencil", theme: theme) {
+                    Task {
+                        await appState.clipToNote(
+                            sourceID: primary.sourceID,
+                            quote: primary.verbatimExcerpt,
+                            headingPath: primary.headingPath,
+                            newNoteTitle: String(turn.question.prefix(52))
+                        )
+                    }
+                }
+
+                subtleActionButton("Draft Cards", icon: "rectangle.stack.badge.plus", theme: theme) {
+                    Task {
+                        await appState.draftFlashcards(
+                            sourceID: primary.sourceID,
+                            targetCardCount: 5
+                        )
+                    }
+                }
+                .disabled(appState.isDraftingCards)
+            }
+
+            subtleActionButton("Copy", icon: "doc.on.doc", theme: theme) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(turn.answerText, forType: .string)
+                appState.showToast("Copied response.", style: .info)
+            }
+        }
+        .opacity(isHovered ? 1.0 : 0.62)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy) {
+        DispatchQueue.main.async {
+            withAnimation(.easeOut(duration: 0.22)) {
+                proxy.scrollTo("chat-bottom-anchor", anchor: .bottom)
             }
         }
     }
@@ -926,60 +931,252 @@ struct GroundedQAView: View {
         return map
     }
 
-    private func renderInteractiveAnswer(
+    private enum AnswerBlock: Identifiable {
+        case heading(id: Int, level: Int, text: String)
+        case bullet(id: Int, text: String)
+        case codeBlock(id: Int, code: String)
+        case paragraph(id: Int, text: String)
+
+        var id: Int {
+            switch self {
+            case .heading(let id, _, _): return id
+            case .bullet(let id, _): return id
+            case .codeBlock(let id, _): return id
+            case .paragraph(let id, _): return id
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func renderStructuredAnswer(
         _ rawMarkdown: String,
         chipLookup: [String: CitationChip],
         theme: ThemePalette
-    ) -> AttributedString {
-        var transformed = rawMarkdown
-        let pattern = #"\[(C(\d+))\]"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let fullRange = NSRange(transformed.startIndex..<transformed.endIndex, in: transformed)
-            let matches = regex.matches(in: transformed, range: fullRange).reversed()
-            for match in matches {
-                guard let wholeRange = Range(match.range, in: transformed),
-                      let keyRange = Range(match.range(at: 1), in: transformed),
-                      let numRange = Range(match.range(at: 2), in: transformed) else { continue }
-                let key = String(transformed[keyRange]).uppercased()
-                let num = String(transformed[numRange])
-                if chipLookup[key] != nil {
-                    transformed.replaceSubrange(wholeRange, with: "[\\[\(num)\\]](oln-cite://\(key))")
+    ) -> some View {
+        let blocks = parseAnswerBlocks(rawMarkdown)
+
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(blocks) { block in
+                switch block {
+                case .heading(_, let level, let text):
+                    Text(renderInteractiveInline(text, chipLookup: chipLookup, theme: theme))
+                        .font(.system(size: level == 1 ? 17 : (level == 2 ? 15.5 : 14.5), weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                        .padding(.top, 4)
+
+                case .bullet(_, let text):
+                    HStack(alignment: .firstTextBaseline, spacing: 9) {
+                        Circle()
+                            .fill(theme.inkTertiary)
+                            .frame(width: 4.5, height: 4.5)
+                            .offset(y: -2.5)
+                        Text(renderInteractiveInline(text, chipLookup: chipLookup, theme: theme))
+                            .font(.system(size: 14))
+                            .foregroundStyle(theme.inkPrimary)
+                            .lineSpacing(5.5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.leading, 4)
+
+                case .codeBlock(_, let code):
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        Text(code)
+                            .font(.system(size: 12.5, design: .monospaced))
+                            .foregroundStyle(theme.inkPrimary)
+                            .textSelection(.enabled)
+                            .padding(12)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(theme.cardMuted)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(theme.border, lineWidth: 0.75)
+                    )
+
+                case .paragraph(_, let text):
+                    Text(renderInteractiveInline(text, chipLookup: chipLookup, theme: theme))
+                        .font(.system(size: 14.5))
+                        .foregroundStyle(theme.inkPrimary)
+                        .lineSpacing(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.openURL, OpenURLAction { url in
+            if url.scheme == "oln-cite", let key = url.host,
+               let chip = chipLookup[key.uppercased()] {
+                Task { await appState.inspectCitation(chip: chip) }
+                return .handled
+            }
+            return .systemAction
+        })
+    }
+
+    private func parseAnswerBlocks(_ raw: String) -> [AnswerBlock] {
+        let lines = raw.components(separatedBy: "\n")
+        var blocks: [AnswerBlock] = []
+        var paragraphLines: [String] = []
+        var inCodeFence = false
+        var codeLines: [String] = []
+        var nextID = 0
+
+        func flushParagraph() {
+            let joined = paragraphLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(id: nextID, text: joined))
+                nextID += 1
+            }
+            paragraphLines = []
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCodeFence {
+                    blocks.append(.codeBlock(id: nextID, code: codeLines.joined(separator: "\n")))
+                    nextID += 1
+                    codeLines = []
+                    inCodeFence = false
+                } else {
+                    flushParagraph()
+                    inCodeFence = true
+                }
+                continue
+            }
+
+            if inCodeFence {
+                codeLines.append(line)
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+            } else if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 3, text: String(trimmed.dropFirst(4))))
+                nextID += 1
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 2, text: String(trimmed.dropFirst(3))))
+                nextID += 1
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(id: nextID, level: 1, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                blocks.append(.bullet(id: nextID, text: String(trimmed.dropFirst(2))))
+                nextID += 1
+            } else {
+                paragraphLines.append(line)
             }
         }
 
-        if var attr = try? AttributedString(
-            markdown: transformed,
+        if inCodeFence && !codeLines.isEmpty {
+            blocks.append(.codeBlock(id: nextID, code: codeLines.joined(separator: "\n")))
+        } else {
+            flushParagraph()
+        }
+
+        return blocks
+    }
+
+    /// Parses inline markdown per segment between `[C#]` markers and appends clickable `[1]` pills directly,
+    /// ensuring an unclosed backtick or truncated excerpt can NEVER leak raw link syntax or break citations.
+    private func renderInteractiveInline(
+        _ rawLine: String,
+        chipLookup: [String: CitationChip],
+        theme: ThemePalette
+    ) -> AttributedString {
+        let pattern = #"\[(C(\d+))\]"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+            return parseSafeInlineMarkdown(rawLine)
+        }
+
+        let nsText = rawLine as NSString
+        let matches = regex.matches(in: rawLine, range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else {
+            return parseSafeInlineMarkdown(rawLine)
+        }
+
+        var result = AttributedString()
+        var cursor = rawLine.startIndex
+
+        for match in matches {
+            guard let wholeRange = Range(match.range, in: rawLine),
+                  let keyRange = Range(match.range(at: 1), in: rawLine),
+                  let numRange = Range(match.range(at: 2), in: rawLine) else { continue }
+
+            if cursor < wholeRange.lowerBound {
+                let segment = String(rawLine[cursor..<wholeRange.lowerBound])
+                result.append(parseSafeInlineMarkdown(segment))
+            }
+
+            let key = String(rawLine[keyRange]).uppercased()
+            let num = String(rawLine[numRange])
+            if chipLookup[key] != nil, let url = URL(string: "oln-cite://\(key)") {
+                var pill = AttributedString("[\(num)]")
+                pill.link = url
+                pill.foregroundColor = theme.blueInk
+                pill.backgroundColor = theme.blueBg
+                pill.font = .system(size: 11.5, weight: .semibold, design: .rounded)
+                result.append(pill)
+            } else {
+                result.append(AttributedString(String(rawLine[wholeRange])))
+            }
+            cursor = wholeRange.upperBound
+        }
+
+        if cursor < rawLine.endIndex {
+            let tail = String(rawLine[cursor..<rawLine.endIndex])
+            result.append(parseSafeInlineMarkdown(tail))
+        }
+
+        return result
+    }
+
+    private func parseSafeInlineMarkdown(_ segment: String) -> AttributedString {
+        let safe = balanceUnclosedBackticks(segment)
+        return (try? AttributedString(
+            markdown: safe,
             options: AttributedString.MarkdownParsingOptions(
                 interpretedSyntax: .inlineOnlyPreservingWhitespace
             )
-        ) {
-            for run in attr.runs {
-                if let link = run.link, link.scheme == "oln-cite" {
-                    attr[run.range].foregroundColor = theme.blueInk
-                    attr[run.range].backgroundColor = theme.blueBg
-                    attr[run.range].font = .system(size: 11.5, weight: .semibold, design: .rounded)
-                }
-            }
-            return attr
+        )) ?? AttributedString(safe)
+    }
+
+    private func balanceUnclosedBackticks(_ text: String) -> String {
+        let backtickCount = text.reduce(0) { $0 + ($1 == "`" ? 1 : 0) }
+        guard backtickCount % 2 == 1, let lastTick = text.lastIndex(of: "`") else {
+            return text
         }
-        return AttributedString(rawMarkdown)
+        let afterTick = text[text.index(after: lastTick)...]
+        if let ellipsisRange = afterTick.range(of: "...") ?? afterTick.range(of: "…") {
+            var copy = text
+            copy.insert("`", at: ellipsisRange.lowerBound)
+            return copy
+        }
+        var copy = text
+        copy.remove(at: lastTick)
+        return copy
     }
 
     private func renderSimpleMarkdown(_ text: String) -> AttributedString {
-        (try? AttributedString(
-            markdown: text,
-            options: AttributedString.MarkdownParsingOptions(
-                interpretedSyntax: .inlineOnlyPreservingWhitespace
-            )
-        )) ?? AttributedString(text)
+        parseSafeInlineMarkdown(text)
     }
 
     private func plainPreview(_ text: String) -> String {
         text
             .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "*", with: "")
             .replacingOccurrences(of: "`", with: "")
             .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "# ", with: "")
     }
 }
 
