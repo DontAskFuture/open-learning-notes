@@ -12,7 +12,7 @@ struct CoreEngineIntegrationTests {
 
     // MARK: - 1. Demo Vault Seeder + Production Factory & Full Vault Lifecycle
 
-    @Test("Production open(vaultURL:) + DemoVaultSeeder creates complete starter notebook idempotently")
+    @Test("Production open(vaultURL:) + DemoVaultSeeder creates multi-project workspace with persisted conversations idempotently")
     func demoSeederAndVaultLifecycle() async throws {
         let vaultURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("oln-demo-vault-\(UUID().uuidString)", isDirectory: true)
@@ -31,12 +31,62 @@ struct CoreEngineIntegrationTests {
         let secondCall = try await engine.seedDemoVaultIfEmpty()
         #expect(secondCall.id == seeded.id)
 
+        // Verify 2 Projects: "Systems Engineering" (2 notebooks) & "AI & Local Retrieval" (1 notebook)
+        let projects = try await engine.listProjects()
+        #expect(projects.count == 2)
+        let systemsProject = try #require(projects.first(where: { $0.name == DemoVaultSeeder.systemsProjectName }))
+        let aiProject = try #require(projects.first(where: { $0.name == DemoVaultSeeder.aiRetrievalProjectName }))
+        #expect(systemsProject.iconName == "cpu")
+        #expect(systemsProject.accentColorHex == "#3B82F6")
+        #expect(aiProject.iconName == "sparkles")
+        #expect(aiProject.accentColorHex == "#10B981")
+
+        let systemsNotebooks = try await engine.listNotebookEntities(projectID: systemsProject.id)
+        let aiNotebooks = try await engine.listNotebookEntities(projectID: aiProject.id)
+        #expect(systemsNotebooks.count == 2)
+        #expect(aiNotebooks.count == 1)
+        #expect(seeded.projectID == systemsProject.id)
+
         let notebooks = try await engine.listNotebooks()
-        #expect(notebooks.count == 1)
-        #expect(notebooks[0].sourceCount == 2)
-        #expect(notebooks[0].noteCount == 2)
-        #expect(notebooks[0].dueCardCount == 3)
-        #expect(notebooks[0].staleSourceCount == 1)
+        #expect(notebooks.count == 3)
+        let starterDTO = try #require(notebooks.first(where: { $0.id == seeded.id }))
+        #expect(starterDTO.projectID == systemsProject.id)
+        #expect(starterDTO.sourceCount == 2)
+        #expect(starterDTO.noteCount == 2)
+        #expect(starterDTO.dueCardCount == 3)
+        #expect(starterDTO.staleSourceCount == 1)
+
+        // Verify Notebook 1 has 2 rich persisted Conversations (pinned first, with real verified [C#] citations!)
+        let starterConversations = try await engine.listConversations(notebookID: seeded.id)
+        #expect(starterConversations.count == 2)
+        #expect(starterConversations[0].isPinned == true)
+        #expect(starterConversations[0].title == "Actor Reentrancy & Suspension Invariants")
+        #expect(starterConversations[0].messageCount == 4)
+        #expect(starterConversations[1].isPinned == false)
+        #expect(starterConversations[1].title == "SQLite WAL Reader Concurrency")
+        #expect(starterConversations[1].messageCount == 2)
+
+        let conv1Messages = try await engine.loadConversationMessages(conversationID: starterConversations[0].id)
+        #expect(conv1Messages.count == 4)
+        #expect(conv1Messages[0].role == .user)
+        #expect(conv1Messages[1].role == .assistant)
+        #expect(!conv1Messages[1].verifiedCitations.isEmpty)
+        let resolvedSeededCite = try await engine.resolveCitation(chunkID: conv1Messages[1].verifiedCitations[0].chunkID)
+        #expect(resolvedSeededCite.sourceID == conv1Messages[1].verifiedCitations[0].sourceID)
+
+        // Verify Notebook 2 ("POSIX Process Groups & Sandboxing") & Notebook 3 ("Hybrid FTS5 & Vector RRF Notes")
+        let posixNotebook = try #require(systemsNotebooks.first(where: { $0.title == DemoVaultSeeder.posixNotebookTitle }))
+        #expect(try await engine.listSourceEntities(notebookID: posixNotebook.id).count == 1)
+        #expect(try await engine.listNotes(notebookID: posixNotebook.id).count == 1)
+
+        let aiNotebook = try #require(aiNotebooks.first)
+        #expect(aiNotebook.title == DemoVaultSeeder.hybridRetrievalNotebookTitle)
+        #expect(try await engine.listSourceEntities(notebookID: aiNotebook.id).count == 1)
+        #expect(try await engine.listNotes(notebookID: aiNotebook.id).count == 1)
+        #expect(try await engine.listConcepts(notebookID: aiNotebook.id).count == 2)
+        let aiConversations = try await engine.listConversations(notebookID: aiNotebook.id)
+        #expect(aiConversations.count == 1)
+        #expect(aiConversations[0].messageCount == 2)
 
         // 2 Pinned Tier 1 Docs with canonical Markdown snapshots on disk
         let sources = try await engine.listSourceEntities(notebookID: seeded.id)
@@ -884,10 +934,14 @@ struct CoreEngineIntegrationTests {
         // Rebuild disposable index cleanly from canonical disk + state/knowledge.sqlite
         let rebuild = try await engine.rebuildSearchIndex()
         #expect(FileManager.default.fileExists(atPath: searchDBBase))
-        #expect(rebuild.indexedSourceCount == 2)
-        #expect(rebuild.indexedNoteCount == 2)
-        #expect(rebuild.indexedChunkCount >= 4)
-        #expect(rebuild.updatedConceptEmbeddings == 6)
+        #expect(rebuild.indexedSourceCount == 4)
+        #expect(rebuild.indexedNoteCount == 4)
+        #expect(rebuild.indexedChunkCount >= 6)
+        #expect(rebuild.updatedConceptEmbeddings == 8)
+
+        // Verify Projects & Persistent Conversations survived deleting `.cache/search-index.sqlite` untouched
+        #expect(try await engine.listProjects().count == 2)
+        #expect(try await engine.listConversations(notebookID: notebook.id).count == 2)
 
         // Verify search works identically after rebuild
         let hitsAfterRebuild = try await engine.instantGroundingRail(
@@ -926,5 +980,203 @@ struct CoreEngineIntegrationTests {
         #expect(selection.directAPIProvider == .openAI)
         #expect(selection.modelID == "gpt-4.1-mini")
         #expect(try await harness.apiKeyStore.apiKey(for: .openAI) == "sk-test-byok-key")
+    }
+
+    // MARK: - 8. Projects & Persistent Conversations Surviving App Restart (Reopening Engine on Same Vault)
+
+    @Test("Projects CRUD, moveNotebook, Conversation auto-titling, pin/rename/delete & full persistence across engine reopen")
+    func projectsAndPersistentConversationsSurviveRestart() async throws {
+        let harness = try TestEngineHarness.make()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+
+        // 1. Create 2 Projects & assign notebooks
+        let projA = try await engine.createProject(
+            name: "Distributed Systems",
+            summary: "Consensus, replication, and WAL durability.",
+            iconName: "network",
+            accentColorHex: "#6366F1"
+        )
+        let projB = try await engine.createProject(
+            name: "Compiler Design",
+            summary: "SSA IR, register allocation, and borrowing.",
+            iconName: "hammer",
+            accentColorHex: "#F59E0B"
+        )
+
+        let nbA = try await engine.createNotebook(
+            CreateNotebookRequestDTO(title: "Raft & WAL Notes", projectID: projA.id)
+        )
+        let nbB = try await engine.createNotebook(
+            CreateNotebookRequestDTO(title: "SSA Optimization", projectID: projB.id)
+        )
+        #expect(nbA.projectID == projA.id)
+        #expect(try await engine.listNotebookEntities(projectID: projA.id).map(\.id) == [nbA.id])
+        #expect(try await engine.listNotebookEntities(projectID: projB.id).map(\.id) == [nbB.id])
+
+        // Pin authoritative doc to nbA so grounded Q&A retrieves real chunks
+        let raftSource = try await engine.pinMarkdownSource(
+            notebookID: nbA.id,
+            title: "Raft Consensus Paper Notes",
+            markdown: """
+            # Raft Consensus
+
+            ## Leader Election & Term Monotonicity
+
+            Raft guarantees Election Safety: at most one leader can be elected in a given term by requiring candidates to win votes from a strict majority quorum.
+
+            ## Log Matching Property
+
+            If two logs contain an entry with the same index and term, then the logs are identical in all entries up through the given index.
+            """
+        )
+
+        // 2. Create a conversation with default "New Conversation" title -> verify auto-titling & live persistence
+        let conv1 = try await engine.createConversation(
+            notebookID: nbA.id,
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [raftSource.id]
+        )
+        #expect(conv1.title == "New Conversation")
+        #expect(conv1.projectID == projA.id)
+        #expect(conv1.messageCount == 0)
+
+        await harness.llmAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "sess-raft-42", model: "mock-sonnet"),
+            .textDelta("Raft guarantees Election Safety by requiring a strict majority quorum per term [C1] [C99]."),
+            .completed(
+                sessionID: "sess-raft-42",
+                usage: TokenUsage(inputTokens: 180, outputTokens: 28),
+                durationMs: 14
+            )
+        ])
+
+        var turn1Events: [GroundedAnswerEvent] = []
+        for try await event in engine.askGroundedQuestion(
+            notebookID: nbA.id,
+            question: "How does Raft guarantee Election Safety across terms?",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [raftSource.id],
+            conversationID: conv1.id
+        ) {
+            turn1Events.append(event)
+        }
+        #expect(turn1Events.contains {
+            if case .completed = $0.payload { return true }
+            return false
+        })
+
+        let convAfterTurn1 = try #require(try await engine.fetchConversation(id: conv1.id))
+        #expect(convAfterTurn1.title == "How does Raft guarantee Election Safety across terms?")
+        #expect(convAfterTurn1.messageCount == 2)
+        #expect(convAfterTurn1.providerSessionID == "sess-raft-42")
+        #expect(convAfterTurn1.lastMessagePreview.contains("Election Safety"))
+
+        let messagesAfterTurn1 = try await engine.loadConversationMessages(conversationID: conv1.id)
+        #expect(messagesAfterTurn1.count == 2)
+        #expect(messagesAfterTurn1[0].role == .user)
+        #expect(messagesAfterTurn1[0].contentMarkdown == "How does Raft guarantee Election Safety across terms?")
+        #expect(messagesAfterTurn1[1].role == .assistant)
+        #expect(messagesAfterTurn1[1].contentMarkdown.contains("[C1]"))
+        #expect(!messagesAfterTurn1[1].contentMarkdown.contains("[C99]"))
+        #expect(messagesAfterTurn1[1].verifiedCitations.count == 1)
+        #expect(messagesAfterTurn1[1].verifiedCitations[0].citationKey == "C1")
+        #expect(!messagesAfterTurn1[1].retrievedChips.isEmpty)
+        #expect(messagesAfterTurn1[1].railLatencyMs != nil)
+        #expect(messagesAfterTurn1[1].totalLatencyMs == 14)
+        #expect(messagesAfterTurn1[1].warningMessage?.contains("C99") == true)
+
+        // 3. Second turn using offline local grounded fallback -> verifies fallback persistence + preserved title + auto session resume!
+        await harness.llmAdapter.setStreamScript(
+            [],
+            error: ProviderError.notAuthenticated(provider: .claudeCode, guidance: "Sign in to Claude")
+        )
+        for try await _ in engine.askGroundedQuestion(
+            notebookID: nbA.id,
+            question: "What is the Log Matching Property?",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [raftSource.id],
+            conversationID: conv1.id
+        ) {}
+
+        // Verify the provider adapter automatically received the prior persisted `providerSessionID`
+        #expect(await harness.llmAdapter.lastStreamRequest?.sessionID == "sess-raft-42")
+
+        let convAfterTurn2 = try #require(try await engine.fetchConversation(id: conv1.id))
+        #expect(convAfterTurn2.title == "How does Raft guarantee Election Safety across terms?") // NOT overwritten!
+        #expect(convAfterTurn2.messageCount == 4)
+
+        let messagesAfterTurn2 = try await engine.loadConversationMessages(conversationID: conv1.id)
+        #expect(messagesAfterTurn2.count == 4)
+        #expect(messagesAfterTurn2[2].role == .user)
+        #expect(messagesAfterTurn2[3].role == .assistant)
+        #expect(messagesAfterTurn2[3].providerLabel == "Local Grounded Fallback")
+        #expect(messagesAfterTurn2[3].warningMessage?.contains("No authenticated LLM provider") == true)
+        #expect(!messagesAfterTurn2[3].verifiedCitations.isEmpty)
+
+        // 4. Create a second conversation, rename, pin, move notebook between projects
+        let conv2 = try await engine.createConversation(notebookID: nbA.id, title: "Quorum Sizing")
+        let renamedConv1 = try await engine.renameConversation(conversationID: conv1.id, title: "Raft Election & Log Safety")
+        #expect(renamedConv1.title == "Raft Election & Log Safety")
+
+        let pinnedConv1 = try await engine.setConversationPinned(conversationID: conv1.id, isPinned: true)
+        #expect(pinnedConv1.isPinned == true)
+        // Even if conv2 is touched after conv1, pinned conv1 sorts first!
+        _ = try await engine.renameConversation(conversationID: conv2.id, title: "Quorum Sizing Notes")
+        let orderedConvs = try await engine.listConversations(notebookID: nbA.id)
+        #expect(orderedConvs.map(\.id) == [conv1.id, conv2.id])
+
+        // Move nbA from projA -> projB and verify conversations follow projB!
+        let movedNbA = try await engine.moveNotebook(notebookID: nbA.id, toProjectID: projB.id)
+        #expect(movedNbA.projectID == projB.id)
+        #expect(try await engine.listNotebookEntities(projectID: projA.id).isEmpty)
+        #expect(Set(try await engine.listNotebookEntities(projectID: projB.id).map(\.id)) == Set([nbA.id, nbB.id]))
+        #expect(try await engine.listConversations(projectID: projB.id).map(\.id) == [conv1.id, conv2.id])
+
+        // 5. Simulate full app restart: shutdown current engine & open a brand-new engine against the SAME vault!
+        await engine.shutdown()
+        let reopenedEngine = try OpenLearningCoreEngine.open(
+            vaultURL: harness.vaultURL,
+            apiKeyStore: InMemoryAPIKeyStore(),
+            enableMemoryPressureMonitor: false
+        )
+        defer { Task { await reopenedEngine.shutdown() } }
+
+        let persistedProjects = try await reopenedEngine.listProjects()
+        #expect(persistedProjects.count == 2)
+        #expect(Set(persistedProjects.map(\.name)) == Set(["Distributed Systems", "Compiler Design"]))
+
+        let persistedNotebooksInB = try await reopenedEngine.listNotebookEntities(projectID: projB.id)
+        #expect(Set(persistedNotebooksInB.map(\.id)) == Set([nbA.id, nbB.id]))
+
+        let persistedConvs = try await reopenedEngine.listConversations(notebookID: nbA.id)
+        #expect(persistedConvs.map(\.id) == [conv1.id, conv2.id])
+        #expect(persistedConvs[0].title == "Raft Election & Log Safety")
+        #expect(persistedConvs[0].isPinned == true)
+        #expect(persistedConvs[0].messageCount == 4)
+        #expect(persistedConvs[0].providerSessionID == "sess-raft-42")
+
+        let persistedMessages = try await reopenedEngine.loadConversationMessages(conversationID: conv1.id)
+        #expect(persistedMessages.count == 4)
+        #expect(persistedMessages[1].verifiedCitations.count == 1)
+        #expect(persistedMessages[3].providerLabel == "Local Grounded Fallback")
+
+        // Verify saved citation chips resolve cleanly IMMEDIATELY after restart (both by chunkID and by chip!)
+        let savedChip = persistedMessages[1].verifiedCitations[0]
+        let resolvedByID = try await reopenedEngine.resolveCitation(chunkID: savedChip.chunkID)
+        let resolvedByChip = try await reopenedEngine.resolveCitation(chip: savedChip)
+        #expect(resolvedByID.sourceID == raftSource.id)
+        #expect(resolvedByChip.sourceID == raftSource.id)
+        #expect(resolvedByChip.snapshotMarkdown.contains("Election Safety"))
+
+        // 6. Verify deleteConversation cascades messages & deleteProject detaches notebooks cleanly
+        try await reopenedEngine.deleteConversation(conversationID: conv1.id)
+        #expect(try await reopenedEngine.fetchConversation(id: conv1.id) == nil)
+        #expect(try await reopenedEngine.knowledgeStore.listConversationMessages(conversationID: conv1.id).isEmpty)
+
+        try await reopenedEngine.deleteProject(id: projB.id)
+        #expect(try await reopenedEngine.fetchProject(id: projB.id) == nil)
+        let detachedAfterDelete = try #require(try await reopenedEngine.fetchNotebook(id: nbA.id))
+        #expect(detachedAfterDelete.projectID == nil)
     }
 }

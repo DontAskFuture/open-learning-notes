@@ -12,7 +12,7 @@ import Foundation
 ///   `SourceAnchor` has `anchorStatus` in `[.stalePendingReview, .sourceRemoved]`.
 /// - Supports idempotent append-only JSONL backups via `VaultBackupExporter`.
 public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
-    public static let currentSchemaVersion: Int = 1
+    public static let currentSchemaVersion: Int = 2
 
     public let databasePath: String
     private let connection: SQLiteConnection
@@ -81,19 +81,123 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
         connection.close()
     }
 
+    // MARK: - Projects
+
+    public func createProject(_ project: Project) async throws {
+        let sql = """
+        INSERT INTO projects (
+            id, slug, name, summary, icon_name, accent_color_hex,
+            is_archived, sort_order, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        try connection.run(sql, bindings: [
+            .ulid(project.id),
+            .text(project.slug),
+            .text(project.name),
+            .text(project.summary),
+            .text(project.iconName),
+            .text(project.accentColorHex),
+            .bool(project.isArchived),
+            .int(project.sortOrder),
+            .date(project.createdAt),
+            .date(project.updatedAt)
+        ])
+    }
+
+    public func fetchProject(id: ULID) async throws -> Project? {
+        guard let row = try connection.queryOne(
+            "SELECT * FROM projects WHERE id = ?;",
+            bindings: [.ulid(id)]
+        ) else {
+            return nil
+        }
+        return try decodeProject(row)
+    }
+
+    public func fetchProject(slug: String) async throws -> Project? {
+        guard let row = try connection.queryOne(
+            "SELECT * FROM projects WHERE slug = ?;",
+            bindings: [.text(slug)]
+        ) else {
+            return nil
+        }
+        return try decodeProject(row)
+    }
+
+    public func listProjects(includeArchived: Bool) async throws -> [Project] {
+        let rows: [SQLiteRow]
+        if includeArchived {
+            rows = try connection.query(
+                "SELECT * FROM projects ORDER BY sort_order ASC, created_at ASC, id ASC;"
+            )
+        } else {
+            rows = try connection.query(
+                "SELECT * FROM projects WHERE is_archived = 0 ORDER BY sort_order ASC, created_at ASC, id ASC;"
+            )
+        }
+        return try rows.map(decodeProject)
+    }
+
+    public func updateProject(_ project: Project) async throws {
+        let sql = """
+        UPDATE projects SET
+            slug = ?,
+            name = ?,
+            summary = ?,
+            icon_name = ?,
+            accent_color_hex = ?,
+            is_archived = ?,
+            sort_order = ?,
+            updated_at = ?
+        WHERE id = ?;
+        """
+        let changes = try connection.run(sql, bindings: [
+            .text(project.slug),
+            .text(project.name),
+            .text(project.summary),
+            .text(project.iconName),
+            .text(project.accentColorHex),
+            .bool(project.isArchived),
+            .int(project.sortOrder),
+            .date(project.updatedAt),
+            .ulid(project.id)
+        ])
+        if changes == 0 {
+            throw StorageError.notFound(entity: "Project", id: project.id.canonicalString)
+        }
+    }
+
+    /// Deletes a project and detaches any referencing notebooks/conversations (`project_id = NULL`)
+    /// so deleting a project never destroys durable notebooks, notes, flashcards, or review history.
+    public func deleteProject(id: ULID) async throws {
+        try connection.inTransaction { conn in
+            let now = Date()
+            try conn.run(
+                "UPDATE notebooks SET project_id = NULL, updated_at = ? WHERE project_id = ?;",
+                bindings: [.date(now), .ulid(id)]
+            )
+            try conn.run(
+                "UPDATE conversations SET project_id = NULL, updated_at = ? WHERE project_id = ?;",
+                bindings: [.date(now), .ulid(id)]
+            )
+            try conn.run("DELETE FROM projects WHERE id = ?;", bindings: [.ulid(id)])
+        }
+    }
+
     // MARK: - Notebooks
 
     public func createNotebook(_ notebook: Notebook) async throws {
         let sql = """
         INSERT INTO notebooks (
-            id, slug, title, vault_rel_path,
+            id, project_id, slug, title, vault_rel_path,
             default_target_retention, daily_new_card_limit,
             strict_grounding_mode, include_user_notes_in_rag,
             created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         try connection.run(sql, bindings: [
             .ulid(notebook.id),
+            .ulid(notebook.projectID),
             .text(notebook.slug),
             .text(notebook.title),
             .text(notebook.vaultRelPath),
@@ -131,9 +235,21 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
         return try rows.map(decodeNotebook)
     }
 
+    public func listNotebooks(projectID: ULID?) async throws -> [Notebook] {
+        guard let projectID else {
+            return try await listNotebooks()
+        }
+        let rows = try connection.query(
+            "SELECT * FROM notebooks WHERE project_id = ? ORDER BY created_at ASC, id ASC;",
+            bindings: [.ulid(projectID)]
+        )
+        return try rows.map(decodeNotebook)
+    }
+
     public func updateNotebook(_ notebook: Notebook) async throws {
         let sql = """
         UPDATE notebooks SET
+            project_id = ?,
             slug = ?,
             title = ?,
             vault_rel_path = ?,
@@ -145,6 +261,7 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
         WHERE id = ?;
         """
         let changes = try connection.run(sql, bindings: [
+            .ulid(notebook.projectID),
             .text(notebook.slug),
             .text(notebook.title),
             .text(notebook.vaultRelPath),
@@ -173,6 +290,173 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
             )
             try conn.run("DELETE FROM notebooks WHERE id = ?;", bindings: [.ulid(id)])
         }
+    }
+
+    // MARK: - Persistent Conversations & Messages
+
+    public func createConversation(_ conversation: Conversation) async throws {
+        let selectedSourcesJSON = try encodeJSONString(conversation.selectedSourceIDs)
+        let sql = """
+        INSERT INTO conversations (
+            id, notebook_id, project_id, title, provider_kind, model_id,
+            grounding_mode, selected_source_ids_json, provider_session_id,
+            is_pinned, message_count, last_message_preview,
+            created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """
+        try connection.run(sql, bindings: [
+            .ulid(conversation.id),
+            .ulid(conversation.notebookID),
+            .ulid(conversation.projectID),
+            .text(conversation.title),
+            .text(conversation.providerKind.rawValue),
+            .text(conversation.modelID),
+            .text(conversation.groundingMode.rawValue),
+            .text(selectedSourcesJSON),
+            .text(conversation.providerSessionID),
+            .bool(conversation.isPinned),
+            .int(conversation.messageCount),
+            .text(conversation.lastMessagePreview),
+            .date(conversation.createdAt),
+            .date(conversation.updatedAt)
+        ])
+    }
+
+    public func fetchConversation(id: ULID) async throws -> Conversation? {
+        guard let row = try connection.queryOne(
+            "SELECT * FROM conversations WHERE id = ?;",
+            bindings: [.ulid(id)]
+        ) else {
+            return nil
+        }
+        return try decodeConversation(row)
+    }
+
+    public func listConversations(notebookID: ULID) async throws -> [Conversation] {
+        let rows = try connection.query(
+            """
+            SELECT * FROM conversations
+            WHERE notebook_id = ?
+            ORDER BY is_pinned DESC, updated_at DESC, id DESC;
+            """,
+            bindings: [.ulid(notebookID)]
+        )
+        return try rows.map(decodeConversation)
+    }
+
+    public func listConversations(projectID: ULID) async throws -> [Conversation] {
+        let rows = try connection.query(
+            """
+            SELECT * FROM conversations
+            WHERE project_id = ?
+               OR notebook_id IN (SELECT id FROM notebooks WHERE project_id = ?)
+            ORDER BY is_pinned DESC, updated_at DESC, id DESC;
+            """,
+            bindings: [.ulid(projectID), .ulid(projectID)]
+        )
+        return try rows.map(decodeConversation)
+    }
+
+    public func updateConversation(_ conversation: Conversation) async throws {
+        let selectedSourcesJSON = try encodeJSONString(conversation.selectedSourceIDs)
+        let sql = """
+        UPDATE conversations SET
+            project_id = ?,
+            title = ?,
+            provider_kind = ?,
+            model_id = ?,
+            grounding_mode = ?,
+            selected_source_ids_json = ?,
+            provider_session_id = ?,
+            is_pinned = ?,
+            message_count = ?,
+            last_message_preview = ?,
+            updated_at = ?
+        WHERE id = ?;
+        """
+        let changes = try connection.run(sql, bindings: [
+            .ulid(conversation.projectID),
+            .text(conversation.title),
+            .text(conversation.providerKind.rawValue),
+            .text(conversation.modelID),
+            .text(conversation.groundingMode.rawValue),
+            .text(selectedSourcesJSON),
+            .text(conversation.providerSessionID),
+            .bool(conversation.isPinned),
+            .int(conversation.messageCount),
+            .text(conversation.lastMessagePreview),
+            .date(conversation.updatedAt),
+            .ulid(conversation.id)
+        ])
+        if changes == 0 {
+            throw StorageError.notFound(entity: "Conversation", id: conversation.id.canonicalString)
+        }
+    }
+
+    public func deleteConversation(id: ULID) async throws {
+        try connection.run("DELETE FROM conversations WHERE id = ?;", bindings: [.ulid(id)])
+    }
+
+    public func appendConversationMessage(_ message: ConversationMessage) async throws {
+        let retrievedJSON = try encodeJSONString(message.retrievedChips)
+        let verifiedJSON = try encodeJSONString(message.verifiedCitations)
+        let preview = Self.makeMessagePreview(from: message.contentMarkdown)
+
+        try connection.inTransaction { conn in
+            let insertSQL = """
+            INSERT INTO conversation_messages (
+                id, conversation_id, role, content_md, grounding_mode,
+                provider_label, rail_latency_ms, total_latency_ms,
+                retrieved_chips_json, verified_citations_json,
+                warning_message, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            try conn.run(insertSQL, bindings: [
+                .ulid(message.id),
+                .ulid(message.conversationID),
+                .text(message.role.rawValue),
+                .text(message.contentMarkdown),
+                .text(message.groundingMode.rawValue),
+                .text(message.providerLabel),
+                .int(message.railLatencyMs),
+                .int(message.totalLatencyMs),
+                .text(retrievedJSON),
+                .text(verifiedJSON),
+                .text(message.warningMessage),
+                .date(message.createdAt)
+            ])
+
+            try conn.run(
+                """
+                UPDATE conversations
+                SET message_count = (
+                        SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = ?
+                    ),
+                    last_message_preview = ?,
+                    updated_at = CASE WHEN updated_at >= ? THEN updated_at ELSE ? END
+                WHERE id = ?;
+                """,
+                bindings: [
+                    .ulid(message.conversationID),
+                    .text(preview),
+                    .date(message.createdAt),
+                    .date(message.createdAt),
+                    .ulid(message.conversationID)
+                ]
+            )
+        }
+    }
+
+    public func listConversationMessages(conversationID: ULID) async throws -> [ConversationMessage] {
+        let rows = try connection.query(
+            """
+            SELECT * FROM conversation_messages
+            WHERE conversation_id = ?
+            ORDER BY created_at ASC, id ASC;
+            """,
+            bindings: [.ulid(conversationID)]
+        )
+        return try rows.map(decodeConversationMessage)
     }
 
     // MARK: - Sources & WatchPolicy
@@ -1463,9 +1747,25 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
         }
     }
 
+    private func decodeProject(_ row: SQLiteRow) throws -> Project {
+        Project(
+            id: try row.ulid("id"),
+            slug: try row.string("slug"),
+            name: try row.string("name"),
+            summary: try row.string("summary"),
+            iconName: try row.string("icon_name"),
+            accentColorHex: try row.string("accent_color_hex"),
+            isArchived: try row.bool("is_archived"),
+            sortOrder: try row.int("sort_order"),
+            createdAt: try row.date("created_at"),
+            updatedAt: try row.date("updated_at")
+        )
+    }
+
     private func decodeNotebook(_ row: SQLiteRow) throws -> Notebook {
         Notebook(
             id: try row.ulid("id"),
+            projectID: try row.optionalULID("project_id"),
             slug: try row.string("slug"),
             title: try row.string("title"),
             vaultRelPath: try row.string("vault_rel_path"),
@@ -1476,6 +1776,55 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
             createdAt: try row.date("created_at"),
             updatedAt: try row.date("updated_at")
         )
+    }
+
+    private func decodeConversation(_ row: SQLiteRow) throws -> Conversation {
+        Conversation(
+            id: try row.ulid("id"),
+            notebookID: try row.ulid("notebook_id"),
+            projectID: try row.optionalULID("project_id"),
+            title: try row.string("title"),
+            providerKind: try row.rawEnum("provider_kind", as: ProviderKind.self),
+            modelID: try row.optionalString("model_id"),
+            groundingMode: try row.rawEnum("grounding_mode", as: GroundingMode.self),
+            selectedSourceIDs: try row.json("selected_source_ids_json", as: [ULID].self, decoder: decoder),
+            providerSessionID: try row.optionalString("provider_session_id"),
+            isPinned: try row.bool("is_pinned"),
+            messageCount: try row.int("message_count"),
+            lastMessagePreview: try row.string("last_message_preview"),
+            createdAt: try row.date("created_at"),
+            updatedAt: try row.date("updated_at")
+        )
+    }
+
+    private func decodeConversationMessage(_ row: SQLiteRow) throws -> ConversationMessage {
+        ConversationMessage(
+            id: try row.ulid("id"),
+            conversationID: try row.ulid("conversation_id"),
+            role: try row.rawEnum("role", as: ConversationRole.self),
+            contentMarkdown: try row.string("content_md"),
+            groundingMode: try row.rawEnum("grounding_mode", as: GroundingMode.self),
+            providerLabel: try row.string("provider_label"),
+            railLatencyMs: try row.optionalInt("rail_latency_ms"),
+            totalLatencyMs: try row.optionalInt("total_latency_ms"),
+            retrievedChips: try row.json("retrieved_chips_json", as: [CitationChip].self, decoder: decoder),
+            verifiedCitations: try row.json("verified_citations_json", as: [CitationChip].self, decoder: decoder),
+            warningMessage: try row.optionalString("warning_message"),
+            createdAt: try row.date("created_at")
+        )
+    }
+
+    private static func makeMessagePreview(from markdown: String, maxLength: Int = 140) -> String {
+        let singleLine = markdown
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard singleLine.count > maxLength else {
+            return singleLine
+        }
+        let endIndex = singleLine.index(singleLine.startIndex, offsetBy: maxLength)
+        let prefix = String(singleLine[..<endIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return prefix + "…"
     }
 
     private func decodeSource(_ row: SQLiteRow) throws -> Source {
@@ -1788,7 +2137,7 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
     // MARK: - Schema Migrations (Zero Derived Vectors / Binding Reconciliation #1)
 
     private static func migrateIfNeeded(connection: SQLiteConnection) throws {
-        let version = try connection.userVersion()
+        var version = try connection.userVersion()
         if version > currentSchemaVersion {
             throw StorageError.migrationFailed(
                 version: version,
@@ -1801,6 +2150,7 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
                     try conn.execute(schemaV1SQL)
                     try conn.setUserVersion(1)
                 }
+                version = 1
             } catch let storageError as StorageError {
                 throw StorageError.migrationFailed(
                     version: 1,
@@ -1808,7 +2158,82 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
                 )
             }
         }
+        if version < 2 {
+            do {
+                try connection.inTransaction { conn in
+                    try conn.execute(schemaV2TablesSQL)
+                    let notebookColumns = try conn.query("PRAGMA table_info(notebooks);")
+                    let hasProjectID = try notebookColumns.contains { try $0.string("name") == "project_id" }
+                    if !hasProjectID {
+                        try conn.execute(
+                            "ALTER TABLE notebooks ADD COLUMN project_id TEXT REFERENCES projects(id) ON DELETE SET NULL;"
+                        )
+                    }
+                    try conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_notebooks_project ON notebooks(project_id, created_at ASC);"
+                    )
+                    try conn.setUserVersion(2)
+                }
+            } catch let storageError as StorageError {
+                throw StorageError.migrationFailed(
+                    version: 2,
+                    message: storageError.errorDescription ?? "Unknown schema v2 error"
+                )
+            }
+        }
     }
+
+    private static let schemaV2TablesSQL = """
+    CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        summary TEXT NOT NULL DEFAULT '',
+        icon_name TEXT NOT NULL DEFAULT 'folder',
+        accent_color_hex TEXT NOT NULL DEFAULT '#3B82F6',
+        is_archived INTEGER NOT NULL DEFAULT 0,
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_projects_sort ON projects(is_archived, sort_order, created_at);
+
+    CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY,
+        notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+        title TEXT NOT NULL,
+        provider_kind TEXT NOT NULL,
+        model_id TEXT,
+        grounding_mode TEXT NOT NULL,
+        selected_source_ids_json TEXT NOT NULL DEFAULT '[]',
+        provider_session_id TEXT,
+        is_pinned INTEGER NOT NULL DEFAULT 0,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        last_message_preview TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversations_notebook ON conversations(notebook_id, is_pinned DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id, is_pinned DESC, updated_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
+
+    CREATE TABLE IF NOT EXISTS conversation_messages (
+        id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+        role TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        grounding_mode TEXT NOT NULL,
+        provider_label TEXT NOT NULL DEFAULT '',
+        rail_latency_ms INTEGER,
+        total_latency_ms INTEGER,
+        retrieved_chips_json TEXT NOT NULL DEFAULT '[]',
+        verified_citations_json TEXT NOT NULL DEFAULT '[]',
+        warning_message TEXT,
+        created_at REAL NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_conversation_messages_conv ON conversation_messages(conversation_id, created_at ASC, id ASC);
+    """
 
     private static let schemaV1SQL = """
     CREATE TABLE IF NOT EXISTS notebooks (

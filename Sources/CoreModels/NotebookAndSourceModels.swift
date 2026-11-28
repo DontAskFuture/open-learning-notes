@@ -6,6 +6,7 @@ import Foundation
 /// Stored canonically in `state/knowledge.sqlite` with portable config mirrored to `notebook.toml`.
 public struct Notebook: Identifiable, Codable, Sendable, Hashable {
     public let id: ULID
+    public var projectID: ULID?
     public var slug: String
     public var title: String
     public var vaultRelPath: String
@@ -18,6 +19,7 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
 
     public init(
         id: ULID = .generate(),
+        projectID: ULID? = nil,
         slug: String,
         title: String,
         vaultRelPath: String,
@@ -29,6 +31,7 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
         updatedAt: Date = Date()
     ) {
         self.id = id
+        self.projectID = projectID
         self.slug = slug
         self.title = title
         self.vaultRelPath = vaultRelPath

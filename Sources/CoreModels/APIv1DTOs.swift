@@ -20,10 +20,87 @@ public struct APIErrorDTO: Codable, Sendable, Hashable {
     }
 }
 
-// MARK: - Notebooks & Sources
+// MARK: - Projects, Notebooks & Sources
+
+public struct ProjectDTO: Identifiable, Codable, Sendable, Hashable {
+    public let id: ULID
+    public let slug: String
+    public let name: String
+    public let summary: String
+    public let iconName: String
+    public let accentColorHex: String
+    public let isArchived: Bool
+    public let sortOrder: Int
+    public let notebookCount: Int
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        id: ULID,
+        slug: String,
+        name: String,
+        summary: String = "",
+        iconName: String = "folder",
+        accentColorHex: String = "#3B82F6",
+        isArchived: Bool = false,
+        sortOrder: Int = 0,
+        notebookCount: Int = 0,
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.slug = slug
+        self.name = name
+        self.summary = summary
+        self.iconName = iconName
+        self.accentColorHex = accentColorHex
+        self.isArchived = isArchived
+        self.sortOrder = sortOrder
+        self.notebookCount = notebookCount
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(project: Project, notebookCount: Int = 0) {
+        self.id = project.id
+        self.slug = project.slug
+        self.name = project.name
+        self.summary = project.summary
+        self.iconName = project.iconName
+        self.accentColorHex = project.accentColorHex
+        self.isArchived = project.isArchived
+        self.sortOrder = project.sortOrder
+        self.notebookCount = notebookCount
+        self.createdAt = project.createdAt
+        self.updatedAt = project.updatedAt
+    }
+}
+
+public struct CreateProjectRequestDTO: Codable, Sendable, Hashable {
+    public let name: String
+    public let slug: String?
+    public let summary: String
+    public let iconName: String
+    public let accentColorHex: String
+
+    public init(
+        name: String,
+        slug: String? = nil,
+        summary: String = "",
+        iconName: String = "folder",
+        accentColorHex: String = "#3B82F6"
+    ) {
+        self.name = name
+        self.slug = slug
+        self.summary = summary
+        self.iconName = iconName
+        self.accentColorHex = accentColorHex
+    }
+}
 
 public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
     public let id: ULID
+    public let projectID: ULID?
     public let slug: String
     public let title: String
     public let defaultTargetRetention: Double
@@ -38,6 +115,7 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
 
     public init(
         id: ULID,
+        projectID: ULID? = nil,
         slug: String,
         title: String,
         defaultTargetRetention: Double,
@@ -51,6 +129,7 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
         updatedAt: Date = Date()
     ) {
         self.id = id
+        self.projectID = projectID
         self.slug = slug
         self.title = title
         self.defaultTargetRetention = defaultTargetRetention
@@ -68,6 +147,7 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
 public struct CreateNotebookRequestDTO: Codable, Sendable, Hashable {
     public let title: String
     public let slug: String?
+    public let projectID: ULID?
     public let defaultTargetRetention: Double?
     public let dailyNewCardLimit: Int?
     public let strictGroundingMode: StrictGroundingMode?
@@ -75,15 +155,141 @@ public struct CreateNotebookRequestDTO: Codable, Sendable, Hashable {
     public init(
         title: String,
         slug: String? = nil,
+        projectID: ULID? = nil,
         defaultTargetRetention: Double? = nil,
         dailyNewCardLimit: Int? = nil,
         strictGroundingMode: StrictGroundingMode? = nil
     ) {
         self.title = title
         self.slug = slug
+        self.projectID = projectID
         self.defaultTargetRetention = defaultTargetRetention
         self.dailyNewCardLimit = dailyNewCardLimit
         self.strictGroundingMode = strictGroundingMode
+    }
+}
+
+public struct ConversationDTO: Identifiable, Codable, Sendable, Hashable {
+    public let id: ULID
+    public let notebookID: ULID
+    public let projectID: ULID?
+    public let title: String
+    public let providerKind: ProviderKind
+    public let modelID: String?
+    public let groundingMode: GroundingMode
+    public let selectedSourceIDs: [ULID]
+    public let providerSessionID: String?
+    public let isPinned: Bool
+    public let messageCount: Int
+    public let lastMessagePreview: String
+    public let createdAt: Date
+    public let updatedAt: Date
+
+    public init(
+        id: ULID,
+        notebookID: ULID,
+        projectID: ULID? = nil,
+        title: String,
+        providerKind: ProviderKind,
+        modelID: String? = nil,
+        groundingMode: GroundingMode,
+        selectedSourceIDs: [ULID] = [],
+        providerSessionID: String? = nil,
+        isPinned: Bool = false,
+        messageCount: Int = 0,
+        lastMessagePreview: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.notebookID = notebookID
+        self.projectID = projectID
+        self.title = title
+        self.providerKind = providerKind
+        self.modelID = modelID
+        self.groundingMode = groundingMode
+        self.selectedSourceIDs = selectedSourceIDs
+        self.providerSessionID = providerSessionID
+        self.isPinned = isPinned
+        self.messageCount = messageCount
+        self.lastMessagePreview = lastMessagePreview
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public init(conversation: Conversation) {
+        self.id = conversation.id
+        self.notebookID = conversation.notebookID
+        self.projectID = conversation.projectID
+        self.title = conversation.title
+        self.providerKind = conversation.providerKind
+        self.modelID = conversation.modelID
+        self.groundingMode = conversation.groundingMode
+        self.selectedSourceIDs = conversation.selectedSourceIDs
+        self.providerSessionID = conversation.providerSessionID
+        self.isPinned = conversation.isPinned
+        self.messageCount = conversation.messageCount
+        self.lastMessagePreview = conversation.lastMessagePreview
+        self.createdAt = conversation.createdAt
+        self.updatedAt = conversation.updatedAt
+    }
+}
+
+public struct ConversationMessageDTO: Identifiable, Codable, Sendable, Hashable {
+    public let id: ULID
+    public let conversationID: ULID
+    public let role: ConversationRole
+    public let contentMarkdown: String
+    public let groundingMode: GroundingMode
+    public let providerLabel: String
+    public let railLatencyMs: Int?
+    public let totalLatencyMs: Int?
+    public let retrievedChips: [CitationChip]
+    public let verifiedCitations: [CitationChip]
+    public let warningMessage: String?
+    public let createdAt: Date
+
+    public init(
+        id: ULID,
+        conversationID: ULID,
+        role: ConversationRole,
+        contentMarkdown: String,
+        groundingMode: GroundingMode,
+        providerLabel: String = "",
+        railLatencyMs: Int? = nil,
+        totalLatencyMs: Int? = nil,
+        retrievedChips: [CitationChip] = [],
+        verifiedCitations: [CitationChip] = [],
+        warningMessage: String? = nil,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.conversationID = conversationID
+        self.role = role
+        self.contentMarkdown = contentMarkdown
+        self.groundingMode = groundingMode
+        self.providerLabel = providerLabel
+        self.railLatencyMs = railLatencyMs
+        self.totalLatencyMs = totalLatencyMs
+        self.retrievedChips = retrievedChips
+        self.verifiedCitations = verifiedCitations
+        self.warningMessage = warningMessage
+        self.createdAt = createdAt
+    }
+
+    public init(message: ConversationMessage) {
+        self.id = message.id
+        self.conversationID = message.conversationID
+        self.role = message.role
+        self.contentMarkdown = message.contentMarkdown
+        self.groundingMode = message.groundingMode
+        self.providerLabel = message.providerLabel
+        self.railLatencyMs = message.railLatencyMs
+        self.totalLatencyMs = message.totalLatencyMs
+        self.retrievedChips = message.retrievedChips
+        self.verifiedCitations = message.verifiedCitations
+        self.warningMessage = message.warningMessage
+        self.createdAt = message.createdAt
     }
 }
 
@@ -214,6 +420,7 @@ public struct HybridSearchResponseDTO: Codable, Sendable, Hashable {
 
 public struct StartRunRequestDTO: Codable, Sendable, Hashable {
     public let notebookID: ULID
+    public let conversationID: ULID?
     public let prompt: String
     public let providerKind: ProviderKind?
     public let modelID: String?
@@ -224,6 +431,7 @@ public struct StartRunRequestDTO: Codable, Sendable, Hashable {
 
     public init(
         notebookID: ULID,
+        conversationID: ULID? = nil,
         prompt: String,
         providerKind: ProviderKind? = nil,
         modelID: String? = nil,
@@ -233,6 +441,7 @@ public struct StartRunRequestDTO: Codable, Sendable, Hashable {
         sessionID: String? = nil
     ) {
         self.notebookID = notebookID
+        self.conversationID = conversationID
         self.prompt = prompt
         self.providerKind = providerKind
         self.modelID = modelID

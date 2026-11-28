@@ -4,22 +4,50 @@ import IngestionEngine
 import StorageEngine
 import StudyGraphEngine
 
-/// Seeds a rich, self-contained starter notebook (*"Swift Concurrency & SQLite Internals"*)
-/// whenever a freshly opened vault has zero notebooks, enabling immediate first-launch
-/// exploration of Grounded Q&A, Pin+Ping Stale Diffs, FSRS-6 Review, Card Staging,
-/// Reading Triage, and the Pedagogical Knowledge Graph with zero external dependencies.
+/// Seeds a realistic multi-project starter workspace whenever a freshly opened vault has zero notebooks,
+/// enabling immediate first-launch exploration of Projects, Persistent Grounded Conversations,
+/// Grounded Q&A, Pin+Ping Stale Diffs, FSRS-6 Review, Card Staging, Reading Triage, and the
+/// Pedagogical Knowledge Graph with zero external dependencies.
 public enum DemoVaultSeeder {
+    public static let systemsProjectName = "Systems Engineering"
+    public static let aiRetrievalProjectName = "AI & Local Retrieval"
+
     public static let starterNotebookTitle = "Swift Concurrency & SQLite Internals"
     public static let starterNotebookSlug = "swift-concurrency-sqlite-internals"
 
+    public static let posixNotebookTitle = "POSIX Process Groups & Sandboxing"
+    public static let posixNotebookSlug = "posix-process-groups-sandboxing"
+
+    public static let hybridRetrievalNotebookTitle = "Hybrid FTS5 & Vector RRF Notes"
+    public static let hybridRetrievalNotebookSlug = "hybrid-fts5-vector-rrf-notes"
+
     public static func seedStarterNotebook(into engine: OpenLearningCoreEngine) async throws -> Notebook {
+        try await seedDemoVaultIfEmpty(into: engine)
+    }
+
+    public static func seedDemoVaultIfEmpty(into engine: OpenLearningCoreEngine) async throws -> Notebook {
         let now = Date()
 
-        // 1. Create Starter Notebook
+        // 0. Create 2 Realistic Projects
+        let systemsProject = try await engine.createProject(
+            name: systemsProjectName,
+            summary: "Swift 6 strict concurrency, SQLite WAL storage internals, and POSIX subprocess sandboxing.",
+            iconName: "cpu",
+            accentColorHex: "#3B82F6"
+        )
+        let aiProject = try await engine.createProject(
+            name: aiRetrievalProjectName,
+            summary: "On-device embeddings, hybrid FTS5 BM25 + SIMD vector RRF retrieval, and closed-world citations.",
+            iconName: "sparkles",
+            accentColorHex: "#10B981"
+        )
+
+        // 1. Create Starter Notebook 1 inside Project 1 ("Systems Engineering")
         let notebookDTO = try await engine.createNotebook(
             CreateNotebookRequestDTO(
                 title: starterNotebookTitle,
                 slug: starterNotebookSlug,
+                projectID: systemsProject.id,
                 defaultTargetRetention: 0.90,
                 dailyNewCardLimit: 15,
                 strictGroundingMode: .allSources
@@ -573,7 +601,413 @@ public enum DemoVaultSeeder {
         _ = try await engine.recomputeConceptMastery(notebookID: notebook.id, now: now)
         try await engine.refreshNotebookCentroid(notebookID: notebook.id)
 
+        // 11. Seed 2 Rich Persisted Grounded Conversations on Notebook 1 (with real verified [C#] citations!)
+        try await seedNotebook1Conversations(
+            engine: engine,
+            notebook: notebook,
+            project: systemsProject,
+            sourceIDs: [swiftDocSource.id, sqliteDocSource.id],
+            now: now
+        )
+
+        // 12. Seed Notebook 2 inside Project 1: "POSIX Process Groups & Sandboxing"
+        try await seedPosixNotebook(
+            engine: engine,
+            project: systemsProject
+        )
+
+        // 13. Seed Notebook 3 inside Project 2: "Hybrid FTS5 & Vector RRF Notes" (+ 2 concepts + 1 persisted conversation)
+        try await seedHybridRetrievalNotebook(
+            engine: engine,
+            project: aiProject,
+            now: now
+        )
+
         return notebook
+    }
+
+    // MARK: - Multi-Project Notebooks & Persisted Conversations Seed Helpers
+
+    private static func seedNotebook1Conversations(
+        engine: OpenLearningCoreEngine,
+        notebook: Notebook,
+        project: Project,
+        sourceIDs: [ULID],
+        now: Date
+    ) async throws {
+        // Conversation 1 (Pinned, 2 full turns with verified [C1]/[C2] citations!)
+        let reentrancyRail = try await engine.instantGroundingRail(
+            notebookID: notebook.id,
+            query: "actor reentrancy await suspension invariants Task handle",
+            limit: 4
+        )
+        let reentrancyVerified = Array(reentrancyRail.prefix(2))
+        let regionRail = try await engine.instantGroundingRail(
+            notebookID: notebook.id,
+            query: "Swift 6 Sendable region-based isolation transfer alias",
+            limit: 4
+        )
+        let regionVerified = Array(regionRail.prefix(1))
+
+        let c1Start = now.addingTimeInterval(-7_200)
+        let conv1 = Conversation(
+            id: .generate(at: c1Start),
+            notebookID: notebook.id,
+            projectID: project.id,
+            title: "Actor Reentrancy & Suspension Invariants",
+            providerKind: .claudeCode,
+            modelID: "claude-sonnet",
+            groundingMode: .allSources,
+            selectedSourceIDs: sourceIDs,
+            providerSessionID: "demo-session-reentrancy-01",
+            isPinned: true,
+            messageCount: 0,
+            lastMessagePreview: "",
+            createdAt: c1Start,
+            updatedAt: c1Start
+        )
+        try await engine.knowledgeStore.createConversation(conv1)
+
+        let c1Turn1UserAt = c1Start
+        let c1Turn1AssistantAt = c1Start.addingTimeInterval(4)
+        let c1Turn2UserAt = c1Start.addingTimeInterval(3_600)
+        let c1Turn2AssistantAt = c1Start.addingTimeInterval(3_605)
+
+        let c1Cite1 = reentrancyVerified.first.map { "[\($0.citationKey)]" } ?? ""
+        let c1Cite2 = reentrancyVerified.count > 1 ? " [\(reentrancyVerified[1].citationKey)]" : ""
+        let c1Turn2Cite = regionVerified.first.map { "[\($0.citationKey)]" } ?? ""
+
+        let conv1Messages: [ConversationMessage] = [
+            ConversationMessage(
+                id: .generate(at: c1Turn1UserAt),
+                conversationID: conv1.id,
+                role: .user,
+                contentMarkdown: "Why can an actor's state change across an `await` suspension point, and how should I avoid duplicate in-flight work?",
+                groundingMode: .allSources,
+                providerLabel: "You",
+                createdAt: c1Turn1UserAt
+            ),
+            ConversationMessage(
+                id: .generate(at: c1Turn1AssistantAt),
+                conversationID: conv1.id,
+                role: .assistant,
+                contentMarkdown: """
+                Swift actors guarantee mutual exclusion for synchronous code, but every `await` is a potential suspension point where the actor remains **reentrant** \(c1Cite1). While the suspended task yields its thread back to Swift's cooperative pool, another caller can enter the actor and mutate isolated properties—so callers must re-validate invariants after resuming \(c1Cite1)\(c1Cite2).
+
+                To coalesce duplicate network or disk requests safely across suspension points, cache the in-flight `Task` handle in actor state **before** awaiting it so concurrent callers join the same task \(c1Cite1).
+                """,
+                groundingMode: .allSources,
+                providerLabel: "Claude Code · claude-sonnet",
+                railLatencyMs: 12,
+                totalLatencyMs: 1_840,
+                retrievedChips: reentrancyRail,
+                verifiedCitations: reentrancyVerified,
+                warningMessage: nil,
+                createdAt: c1Turn1AssistantAt
+            ),
+            ConversationMessage(
+                id: .generate(at: c1Turn2UserAt),
+                conversationID: conv1.id,
+                role: .user,
+                contentMarkdown: "How does Swift 6 region-based isolation let non-Sendable values cross into an actor?",
+                groundingMode: .allSources,
+                providerLabel: "You",
+                createdAt: c1Turn2UserAt
+            ),
+            ConversationMessage(
+                id: .generate(at: c1Turn2AssistantAt),
+                conversationID: conv1.id,
+                role: .assistant,
+                contentMarkdown: """
+                Swift 6 pairs `Sendable` checking with **region-based isolation**: a non-`Sendable` value can transfer across an actor boundary whenever the compiler proves no live alias remains in the sender's isolation region after the handoff \(c1Turn2Cite).
+                """,
+                groundingMode: .allSources,
+                providerLabel: "Claude Code · claude-sonnet",
+                railLatencyMs: 9,
+                totalLatencyMs: 1_290,
+                retrievedChips: regionRail,
+                verifiedCitations: regionVerified,
+                warningMessage: nil,
+                createdAt: c1Turn2AssistantAt
+            )
+        ]
+        for msg in conv1Messages {
+            try await engine.knowledgeStore.appendConversationMessage(msg)
+        }
+
+        // Conversation 2 (Unpinned, 1 full turn with verified [C1] citation)
+        let walRail = try await engine.instantGroundingRail(
+            notebookID: notebook.id,
+            query: "SQLite WAL Write-Ahead Logging concurrent readers synchronous NORMAL",
+            limit: 4
+        )
+        let walVerified = Array(walRail.prefix(1))
+        let walCite = walVerified.first.map { "[\($0.citationKey)]" } ?? ""
+
+        let c2Start = now.addingTimeInterval(-1_800)
+        let conv2 = Conversation(
+            id: .generate(at: c2Start),
+            notebookID: notebook.id,
+            projectID: project.id,
+            title: "SQLite WAL Reader Concurrency",
+            providerKind: .claudeCode,
+            modelID: "claude-sonnet",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: sourceIDs,
+            providerSessionID: "demo-session-sqlite-wal-01",
+            isPinned: false,
+            messageCount: 0,
+            lastMessagePreview: "",
+            createdAt: c2Start,
+            updatedAt: c2Start
+        )
+        try await engine.knowledgeStore.createConversation(conv2)
+
+        let conv2Messages: [ConversationMessage] = [
+            ConversationMessage(
+                id: .generate(at: c2Start),
+                conversationID: conv2.id,
+                role: .user,
+                contentMarkdown: "Why do concurrent SQLite readers never block a writer in WAL mode, and why pair it with `synchronous = NORMAL`?",
+                groundingMode: .pinnedOnly,
+                providerLabel: "You",
+                createdAt: c2Start
+            ),
+            ConversationMessage(
+                id: .generate(at: c2Start.addingTimeInterval(3)),
+                conversationID: conv2.id,
+                role: .assistant,
+                contentMarkdown: """
+                In WAL mode, writers append modified database pages sequentially to the `-wal` file while concurrent readers inspect consistent point-in-time snapshots without blocking \(walCite). Pairing `PRAGMA journal_mode = WAL` with `PRAGMA synchronous = NORMAL` avoids redundant per-commit fsync stalls while preserving crash recovery on APFS volumes \(walCite).
+                """,
+                groundingMode: .pinnedOnly,
+                providerLabel: "Claude Code · claude-sonnet",
+                railLatencyMs: 8,
+                totalLatencyMs: 1_120,
+                retrievedChips: walRail,
+                verifiedCitations: walVerified,
+                warningMessage: nil,
+                createdAt: c2Start.addingTimeInterval(3)
+            )
+        ]
+        for msg in conv2Messages {
+            try await engine.knowledgeStore.appendConversationMessage(msg)
+        }
+    }
+
+    private static func seedPosixNotebook(
+        engine: OpenLearningCoreEngine,
+        project: Project
+    ) async throws {
+        let nbDTO = try await engine.createNotebook(
+            CreateNotebookRequestDTO(
+                title: posixNotebookTitle,
+                slug: posixNotebookSlug,
+                projectID: project.id,
+                defaultTargetRetention: 0.90,
+                dailyNewCardLimit: 12,
+                strictGroundingMode: .allSources
+            )
+        )
+
+        let posixSource = try await engine.pinMarkdownSource(
+            notebookID: nbDTO.id,
+            title: "POSIX Process Groups, Setsid & Subprocess Isolation",
+            markdown: posixSandboxingMarkdown,
+            canonicalURL: "https://pubs.opengroup.org/onlinepubs/9699919799/functions/setpgid.html",
+            sourceType: .sitemapDoc,
+            trustTier: .pinnedAuthoritative,
+            versionMode: .rollingLatest,
+            watchCadence: .weekly,
+            extractionTier: .tier0MarkdownNative,
+            etag: "\"posix-pgid-v1\""
+        )
+
+        let posixMarkdown = try await engine.loadSourceSnapshotMarkdown(sourceID: posixSource.id)
+        let posixChunks = engine.ingestionService.chunkMarkdown(
+            posixMarkdown,
+            snapshotID: posixSource.currentSnapshotID!,
+            sourceID: posixSource.id,
+            notebookID: nbDTO.id,
+            trustTier: .pinnedAuthoritative,
+            maxTokens: MarkdownSectionProcessor.defaultMaxTokens,
+            headingFilter: nil
+        )
+        let posixQuote = "Placing every spawned CLI worker in its own process group via setpgid allows the host to reap the entire process tree atomically with kill(-pgid, SIGKILL)."
+        let matchedChunk = posixChunks.first(where: { $0.text.contains(posixQuote) }) ?? posixChunks[0]
+        let anchor = engine.studyEngine.verifyAndCreateAnchor(
+            quote: posixQuote,
+            in: matchedChunk,
+            snapshotMarkdown: posixMarkdown
+        )
+        try await engine.knowledgeStore.upsertAnchor(anchor)
+
+        _ = try await engine.createNote(
+            notebookID: nbDTO.id,
+            title: "Process Group Reaping Checklist",
+            noteType: .literature,
+            markdownBody: """
+            # Process Group Reaping Checklist
+
+            - Isolate every BYO CLI worker in a dedicated POSIX process group so cancellation or timeout terminates grandchildren cleanly via `kill(-pgid, SIGKILL)` [^cite_pgid].
+            - Set an empty read-only `0555` working directory for Mode A closed-world runs.
+
+            [^cite_pgid]: POSIX Process Groups, Setsid & Subprocess Isolation — Process Group Isolation
+            """,
+            initialAnchorBindings: [("cite_pgid", anchor.id)]
+        )
+    }
+
+    private static func seedHybridRetrievalNotebook(
+        engine: OpenLearningCoreEngine,
+        project: Project,
+        now: Date
+    ) async throws {
+        let nbDTO = try await engine.createNotebook(
+            CreateNotebookRequestDTO(
+                title: hybridRetrievalNotebookTitle,
+                slug: hybridRetrievalNotebookSlug,
+                projectID: project.id,
+                defaultTargetRetention: 0.90,
+                dailyNewCardLimit: 15,
+                strictGroundingMode: .allSources
+            )
+        )
+
+        let retrievalSource = try await engine.pinMarkdownSource(
+            notebookID: nbDTO.id,
+            title: "Hybrid FTS5 BM25 & ARM64 vDSP RRF Architecture",
+            markdown: hybridRetrievalMarkdown,
+            canonicalURL: "https://oln.local/docs/hybrid-fts5-vector-rrf",
+            sourceType: .llmsTxt,
+            trustTier: .pinnedAuthoritative,
+            versionMode: .rollingLatest,
+            watchCadence: .manual,
+            extractionTier: .tier0MarkdownNative,
+            etag: "\"hybrid-rrf-v1\""
+        )
+
+        let cRRF = try await engine.addConcept(
+            notebookID: nbDTO.id,
+            canonicalName: "Reciprocal Rank Fusion (RRF)",
+            slug: "reciprocal-rank-fusion",
+            aliases: ["RRF", "Rank Merging"],
+            summary: "Rank-based fusion formula 1 / (k + rank) with k = 60 merges heterogeneous BM25 and cosine similarity scales cleanly."
+        )
+        let cModeACitation = try await engine.addConcept(
+            notebookID: nbDTO.id,
+            canonicalName: "Closed-World Citation Verification",
+            slug: "closed-world-citation-verification",
+            aliases: ["Mode A Verification", "[C#] Validation"],
+            summary: "Deterministic post-stream validation strips fabricated [C#] markers and guarantees every chip maps to a real retrieved chunk."
+        )
+        _ = try await engine.addGraphEdge(
+            notebookID: nbDTO.id,
+            from: GraphNodeRef(kind: .concept, id: cRRF.id),
+            to: GraphNodeRef(kind: .concept, id: cModeACitation.id),
+            edgeType: .prerequisiteOf,
+            provenance: .user,
+            status: .verified,
+            rationale: "Deterministic top-k hybrid retrieval produces the [C1]..[Cn] chunk map that post-stream citation verification validates against."
+        )
+
+        let retrievalMarkdown = try await engine.loadSourceSnapshotMarkdown(sourceID: retrievalSource.id)
+        let retrievalChunks = engine.ingestionService.chunkMarkdown(
+            retrievalMarkdown,
+            snapshotID: retrievalSource.currentSnapshotID!,
+            sourceID: retrievalSource.id,
+            notebookID: nbDTO.id,
+            trustTier: .pinnedAuthoritative,
+            maxTokens: MarkdownSectionProcessor.defaultMaxTokens,
+            headingFilter: nil
+        )
+        let rrfQuote = "Using k = 60 dampens outlier rank swings between lexical BM25 scores and cosine similarity scores without needing per-corpus score normalization."
+        let matchedChunk = retrievalChunks.first(where: { $0.text.contains(rrfQuote) }) ?? retrievalChunks[0]
+        let anchor = engine.studyEngine.verifyAndCreateAnchor(
+            quote: rrfQuote,
+            in: matchedChunk,
+            snapshotMarkdown: retrievalMarkdown
+        )
+        try await engine.knowledgeStore.upsertAnchor(anchor)
+
+        _ = try await engine.createNote(
+            notebookID: nbDTO.id,
+            title: "RRF Tuning & Citation Verification Notes",
+            noteType: .synthesis,
+            markdownBody: """
+            # RRF Tuning & Citation Verification Notes
+
+            prereq:: [[Reciprocal Rank Fusion (RRF)]]
+
+            Using `k = 60` avoids fragile score calibration between unbounded SQLite FTS5 BM25 weights and `[-1, 1]` cosine similarities [^cite_k60].
+            After streaming finishes, Swift deterministically validates every `[C#]` marker against the retrieved chunk map so zero dead citations survive.
+
+            [^cite_k60]: Hybrid FTS5 BM25 & ARM64 vDSP RRF Architecture — Why k = 60 Works
+            """,
+            conceptIDs: [cRRF.id, cModeACitation.id],
+            initialAnchorBindings: [("cite_k60", anchor.id)]
+        )
+
+        _ = try await engine.recomputeConceptMastery(notebookID: nbDTO.id, now: now)
+        try await engine.refreshNotebookCentroid(notebookID: nbDTO.id)
+
+        // Seed 1 persisted Conversation in Project 2 / Notebook 3
+        let rail = try await engine.instantGroundingRail(
+            notebookID: nbDTO.id,
+            query: "Why k = 60 dampens outlier rank swings BM25 cosine",
+            limit: 4
+        )
+        let verified = Array(rail.prefix(1))
+        let cite = verified.first.map { "[\($0.citationKey)]" } ?? ""
+
+        let convStart = now.addingTimeInterval(-900)
+        let conv = Conversation(
+            id: .generate(at: convStart),
+            notebookID: nbDTO.id,
+            projectID: project.id,
+            title: "Why k = 60 in Reciprocal Rank Fusion?",
+            providerKind: .claudeCode,
+            modelID: "claude-sonnet",
+            groundingMode: .allSources,
+            selectedSourceIDs: [retrievalSource.id],
+            providerSessionID: "demo-session-rrf-01",
+            isPinned: true,
+            messageCount: 0,
+            lastMessagePreview: "",
+            createdAt: convStart,
+            updatedAt: convStart
+        )
+        try await engine.knowledgeStore.createConversation(conv)
+
+        try await engine.knowledgeStore.appendConversationMessage(
+            ConversationMessage(
+                id: .generate(at: convStart),
+                conversationID: conv.id,
+                role: .user,
+                contentMarkdown: "Why does hybrid retrieval use Reciprocal Rank Fusion with `k = 60` instead of averaging raw BM25 and cosine scores?",
+                groundingMode: .allSources,
+                providerLabel: "You",
+                createdAt: convStart
+            )
+        )
+        try await engine.knowledgeStore.appendConversationMessage(
+            ConversationMessage(
+                id: .generate(at: convStart.addingTimeInterval(3)),
+                conversationID: conv.id,
+                role: .assistant,
+                contentMarkdown: """
+                Raw `FTS5` BM25 scores and `vDSP` cosine similarities live on incompatible scales. Using `1 / (60 + rank)` dampens outlier rank swings between lexical and semantic lists without requiring brittle per-corpus score normalization \(cite), while rewarding passages retrieved near the top of both rankings.
+                """,
+                groundingMode: .allSources,
+                providerLabel: "Claude Code · claude-sonnet",
+                railLatencyMs: 7,
+                totalLatencyMs: 980,
+                retrievedChips: rail,
+                verifiedCitations: verified,
+                warningMessage: nil,
+                createdAt: convStart.addingTimeInterval(3)
+            )
+        )
     }
 
     // MARK: - Canonical Starter Markdown Documents
@@ -624,5 +1058,33 @@ public enum DemoVaultSeeder {
     ## Two-Database Durability Split
 
     Separating canonical durable knowledge (`state/knowledge.sqlite`) from derived retrieval indexes (`.cache/search-index.sqlite`) guarantees that embedding model upgrades or cache wipes never risk user notes, review history, or W3C source anchors.
+    """
+
+    private static let posixSandboxingMarkdown = """
+    # POSIX Process Groups & Subprocess Isolation
+
+    ## Process Group Isolation
+
+    Placing every spawned CLI worker in its own process group via setpgid allows the host to reap the entire process tree atomically with kill(-pgid, SIGKILL).
+
+    Without dedicated process groups, cancelling a parent CLI process can orphan grandchildren that continue holding open pipes or consuming memory in the background.
+
+    ## Mode A Read-Only Directory Lockdown
+
+    Launching closed-world turns inside an empty `0555` directory ensures a subprocess has zero writable scratch space and cannot inspect private vault files outside explicitly injected `<source_chunks>` blocks.
+    """
+
+    private static let hybridRetrievalMarkdown = """
+    # Hybrid FTS5 BM25 & ARM64 vDSP RRF Architecture
+
+    ## Why k = 60 Works
+
+    Using k = 60 dampens outlier rank swings between lexical BM25 scores and cosine similarity scores without needing per-corpus score normalization.
+
+    Applying a small trust-tier boost (`1.15x` for pinned authoritative sources) prioritizes official specifications over supplemental blog articles while keeping retrieval latency under 30 milliseconds on Apple Silicon.
+
+    ## Post-Stream Citation Verification
+
+    Every retrieved passage receives a deterministic `[C1]..[Cn]` identifier prior to model inference. After streaming finishes, Swift verifies every inline `[C#]` tag against the active map and strips out-of-range markers so zero dead citation links reach the UI or persisted conversation log.
     """
 }

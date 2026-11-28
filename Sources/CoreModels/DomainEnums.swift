@@ -12,6 +12,15 @@ public enum StrictGroundingMode: String, Codable, Sendable, Hashable, CaseIterab
     case augmented = "augmented"
 }
 
+/// Concise alias for `StrictGroundingMode` used across conversation persistence and UI APIs.
+public typealias GroundingMode = StrictGroundingMode
+
+/// Speaker role for a persisted grounded Q&A `ConversationMessage`.
+public enum ConversationRole: String, Codable, Sendable, Hashable, CaseIterable {
+    case user
+    case assistant
+}
+
 /// Origin/format taxonomy for ingested documentation sources (PRD Section 6.2).
 public enum SourceType: String, Codable, Sendable, Hashable, CaseIterable {
     case llmsTxt = "llms_txt"

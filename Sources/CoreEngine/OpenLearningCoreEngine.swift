@@ -159,7 +159,8 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
 
     // MARK: - Demo Seeding
 
-    /// Seeds a rich starter notebook (*"Swift Concurrency & SQLite Internals"*) if the vault has zero notebooks.
+    /// Seeds a realistic multi-project starter workspace (*"Systems Engineering"* & *"AI & Local Retrieval"*)
+    /// with 3 notebooks and persisted grounded conversations whenever the vault has zero notebooks.
     /// Idempotent: returns the first existing notebook immediately when the vault is already populated.
     @discardableResult
     public func seedDemoVaultIfEmpty() async throws -> Notebook {
@@ -167,13 +168,17 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         if let first = existing.first {
             return first
         }
-        return try await DemoVaultSeeder.seedStarterNotebook(into: self)
+        return try await DemoVaultSeeder.seedDemoVaultIfEmpty(into: self)
     }
 
     // MARK: - Notebooks (CoreEngineAPIProtocol + Desktop Helpers)
 
     public func listNotebooks() async throws -> [NotebookDTO] {
-        let notebooks = try await knowledgeStore.listNotebooks()
+        try await listNotebooks(projectID: nil)
+    }
+
+    public func listNotebooks(projectID: ULID?) async throws -> [NotebookDTO] {
+        let notebooks = try await knowledgeStore.listNotebooks(projectID: projectID)
         var dtos: [NotebookDTO] = []
         dtos.reserveCapacity(notebooks.count)
         for notebook in notebooks {
@@ -182,8 +187,8 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         return dtos
     }
 
-    public func listNotebookEntities() async throws -> [Notebook] {
-        try await knowledgeStore.listNotebooks()
+    public func listNotebookEntities(projectID: ULID? = nil) async throws -> [Notebook] {
+        try await knowledgeStore.listNotebooks(projectID: projectID)
     }
 
     public func fetchNotebook(id: ULID) async throws -> Notebook? {
@@ -194,6 +199,10 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         let trimmedTitle = request.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else {
             throw DomainError.invalidInput(field: "title", reason: "Notebook title cannot be empty")
+        }
+
+        if let projectID = request.projectID {
+            _ = try await requireProject(id: projectID)
         }
 
         let baseSlug = Self.slugify(request.slug?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? request.slug! : trimmedTitle)
@@ -209,6 +218,7 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         let now = Date()
         let notebook = Notebook(
             id: .generate(at: now),
+            projectID: request.projectID,
             slug: uniqueSlug,
             title: trimmedTitle,
             vaultRelPath: "notebooks/\(uniqueSlug)",
@@ -510,11 +520,25 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
 
     // MARK: - Internal Shared Helpers
 
+    func requireProject(id: ULID) async throws -> Project {
+        guard let project = try await knowledgeStore.fetchProject(id: id) else {
+            throw DomainError.entityNotFound(entity: "Project", id: id.canonicalString)
+        }
+        return project
+    }
+
     func requireNotebook(id: ULID) async throws -> Notebook {
         guard let notebook = try await knowledgeStore.fetchNotebook(id: id) else {
             throw DomainError.entityNotFound(entity: "Notebook", id: id.canonicalString)
         }
         return notebook
+    }
+
+    func requireConversation(id: ULID) async throws -> Conversation {
+        guard let conversation = try await knowledgeStore.fetchConversation(id: id) else {
+            throw DomainError.entityNotFound(entity: "Conversation", id: id.canonicalString)
+        }
+        return conversation
     }
 
     func requireSource(id: ULID) async throws -> Source {
@@ -550,6 +574,7 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
 
         return NotebookDTO(
             id: notebook.id,
+            projectID: notebook.projectID,
             slug: notebook.slug,
             title: notebook.title,
             defaultTargetRetention: notebook.defaultTargetRetention,

@@ -394,12 +394,35 @@ public struct GraphLayoutResult: Codable, Sendable, Hashable {
 /// Canonical durable relational persistence boundary implemented by `StorageEngine`.
 /// Never deleted on re-index or embedding upgrades; supports append-only JSONL backups.
 public protocol KnowledgeStoreProtocol: Sendable {
+    // Projects
+    func createProject(_ project: Project) async throws
+    func fetchProject(id: ULID) async throws -> Project?
+    func listProjects(includeArchived: Bool) async throws -> [Project]
+    func updateProject(_ project: Project) async throws
+    /// Deletes a project and cleanly detaches any referencing notebooks/conversations (`project_id = NULL`).
+    func deleteProject(id: ULID) async throws
+
     // Notebooks
     func createNotebook(_ notebook: Notebook) async throws
     func fetchNotebook(id: ULID) async throws -> Notebook?
     func listNotebooks() async throws -> [Notebook]
+    /// Lists notebooks filtered to `projectID` (or all notebooks when `projectID == nil`).
+    func listNotebooks(projectID: ULID?) async throws -> [Notebook]
     func updateNotebook(_ notebook: Notebook) async throws
     func deleteNotebook(id: ULID) async throws
+
+    // Persistent Conversations & Messages
+    func createConversation(_ conversation: Conversation) async throws
+    func fetchConversation(id: ULID) async throws -> Conversation?
+    /// Lists conversations for a notebook ordered pinned-first, then newest `updatedAt`.
+    func listConversations(notebookID: ULID) async throws -> [Conversation]
+    /// Lists conversations scoped to a project ordered pinned-first, then newest `updatedAt`.
+    func listConversations(projectID: ULID) async throws -> [Conversation]
+    func updateConversation(_ conversation: Conversation) async throws
+    /// Deletes a conversation and cascades deletion to all its `ConversationMessage` rows.
+    func deleteConversation(id: ULID) async throws
+    func appendConversationMessage(_ message: ConversationMessage) async throws
+    func listConversationMessages(conversationID: ULID) async throws -> [ConversationMessage]
 
     // Sources & WatchPolicy
     func upsertSource(_ source: Source) async throws

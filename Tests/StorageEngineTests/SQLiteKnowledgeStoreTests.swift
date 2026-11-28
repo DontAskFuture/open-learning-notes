@@ -843,4 +843,326 @@ struct SQLiteKnowledgeStoreTests {
         await searchIndex.close()
         await reopenedStore.close()
     }
+
+    @Test("Schema v2: Project CRUD, notebook assignment, project deletion detachment & Conversation/Message persistence with cascade")
+    func projectAndConversationPersistenceCRUD() async throws {
+        let store = try SQLiteKnowledgeStore(inMemory: true)
+        #expect(try await store.schemaVersion() == 2)
+        #expect(SQLiteKnowledgeStore.currentSchemaVersion == 2)
+
+        let baseDate = Date(timeIntervalSince1970: 1_760_200_000)
+
+        // 1. Projects CRUD & archive filtering
+        var proj1 = Project(
+            slug: "systems-engineering",
+            name: "Systems Engineering",
+            summary: "Concurrency & storage internals",
+            iconName: "cpu",
+            accentColorHex: "#3B82F6",
+            isArchived: false,
+            sortOrder: 0,
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let proj2 = Project(
+            slug: "archived-lab",
+            name: "Archived Lab",
+            summary: "Old experiments",
+            iconName: "archivebox",
+            accentColorHex: "#64748B",
+            isArchived: true,
+            sortOrder: 1,
+            createdAt: baseDate.addingTimeInterval(10),
+            updatedAt: baseDate.addingTimeInterval(10)
+        )
+        try await store.createProject(proj1)
+        try await store.createProject(proj2)
+
+        #expect(try await store.fetchProject(id: proj1.id) == proj1)
+        #expect(try await store.listProjects(includeArchived: false) == [proj1])
+        #expect(try await store.listProjects(includeArchived: true) == [proj1, proj2])
+
+        proj1.name = "Systems & Runtime Engineering"
+        proj1.updatedAt = baseDate.addingTimeInterval(20)
+        try await store.updateProject(proj1)
+        #expect(try await store.fetchProject(id: proj1.id)?.name == "Systems & Runtime Engineering")
+
+        // 2. Notebooks assigned to project & project filtering
+        let nb1 = Notebook(
+            projectID: proj1.id,
+            slug: "swift-concurrency",
+            title: "Swift Concurrency",
+            vaultRelPath: "notebooks/swift-concurrency",
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let nbUnassigned = Notebook(
+            projectID: nil,
+            slug: "scratchpad",
+            title: "Scratchpad",
+            vaultRelPath: "notebooks/scratchpad",
+            createdAt: baseDate.addingTimeInterval(5),
+            updatedAt: baseDate.addingTimeInterval(5)
+        )
+        try await store.createNotebook(nb1)
+        try await store.createNotebook(nbUnassigned)
+
+        #expect(try await store.listNotebooks().count == 2)
+        #expect(try await store.listNotebooks(projectID: nil).count == 2)
+        #expect(try await store.listNotebooks(projectID: proj1.id) == [nb1])
+        #expect(try await store.listNotebooks(projectID: proj2.id).isEmpty)
+
+        // 3. Conversations & Messages CRUD, pinned-first ordering, and cascade deletes
+        let sourceID = ULID.generate()
+        let snapshotID = ULID.generate()
+        let chip = CitationChip(
+            citationKey: "C1",
+            chunkID: ULID.generate(),
+            sourceID: sourceID,
+            snapshotID: snapshotID,
+            sourceTitle: "Swift 6 Spec",
+            headingPath: "Actors > Reentrancy",
+            trustTier: .pinnedAuthoritative,
+            charStart: 0,
+            charEnd: 40,
+            verbatimExcerpt: "Actors are reentrant across await."
+        )
+
+        var convPinnedOlder = Conversation(
+            notebookID: nb1.id,
+            projectID: proj1.id,
+            title: "Pinned Older Thread",
+            providerKind: .claudeCode,
+            modelID: "claude-sonnet",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [sourceID],
+            providerSessionID: "sess-1",
+            isPinned: true,
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        let convRecentUnpinned = Conversation(
+            notebookID: nb1.id,
+            projectID: proj1.id,
+            title: "Recent Unpinned Thread",
+            providerKind: .directAPI,
+            modelID: "gpt-4.1-mini",
+            groundingMode: .allSources,
+            selectedSourceIDs: [],
+            isPinned: false,
+            createdAt: baseDate.addingTimeInterval(600),
+            updatedAt: baseDate.addingTimeInterval(600)
+        )
+        try await store.createConversation(convPinnedOlder)
+        try await store.createConversation(convRecentUnpinned)
+
+        let listedByNb = try await store.listConversations(notebookID: nb1.id)
+        #expect(listedByNb.map(\.id) == [convPinnedOlder.id, convRecentUnpinned.id])
+        let listedByProj = try await store.listConversations(projectID: proj1.id)
+        #expect(listedByProj.map(\.id) == [convPinnedOlder.id, convRecentUnpinned.id])
+
+        let userMsg = ConversationMessage(
+            conversationID: convPinnedOlder.id,
+            role: .user,
+            contentMarkdown: "Why are Swift actors reentrant?",
+            groundingMode: .pinnedOnly,
+            providerLabel: "You",
+            createdAt: baseDate.addingTimeInterval(10)
+        )
+        let assistantMsg = ConversationMessage(
+            conversationID: convPinnedOlder.id,
+            role: .assistant,
+            contentMarkdown: "Because awaiting yields the actor's executor [C1].",
+            groundingMode: .pinnedOnly,
+            providerLabel: "Claude Code · claude-sonnet",
+            railLatencyMs: 11,
+            totalLatencyMs: 920,
+            retrievedChips: [chip],
+            verifiedCitations: [chip],
+            warningMessage: nil,
+            createdAt: baseDate.addingTimeInterval(12)
+        )
+        try await store.appendConversationMessage(userMsg)
+        try await store.appendConversationMessage(assistantMsg)
+
+        let loadedMsgs = try await store.listConversationMessages(conversationID: convPinnedOlder.id)
+        #expect(loadedMsgs == [userMsg, assistantMsg])
+
+        let updatedConv = try #require(try await store.fetchConversation(id: convPinnedOlder.id))
+        #expect(updatedConv.messageCount == 2)
+        #expect(updatedConv.lastMessagePreview.contains("awaiting yields"))
+
+        convPinnedOlder = updatedConv
+        convPinnedOlder.title = "Renamed Thread"
+        convPinnedOlder.providerSessionID = "sess-updated"
+        try await store.updateConversation(convPinnedOlder)
+        #expect(try await store.fetchConversation(id: convPinnedOlder.id)?.title == "Renamed Thread")
+        #expect(try await store.fetchConversation(id: convPinnedOlder.id)?.providerSessionID == "sess-updated")
+
+        // Deleting project detaches notebooks & conversations cleanly (never deletes user notebooks!)
+        try await store.deleteProject(id: proj1.id)
+        #expect(try await store.fetchProject(id: proj1.id) == nil)
+        let detachedNotebook = try #require(try await store.fetchNotebook(id: nb1.id))
+        #expect(detachedNotebook.projectID == nil)
+        let detachedConv = try #require(try await store.fetchConversation(id: convPinnedOlder.id))
+        #expect(detachedConv.projectID == nil)
+
+        // Deleting a conversation cascades its messages cleanly
+        try await store.deleteConversation(id: convPinnedOlder.id)
+        #expect(try await store.fetchConversation(id: convPinnedOlder.id) == nil)
+        #expect(try await store.listConversationMessages(conversationID: convPinnedOlder.id).isEmpty)
+
+        // Deleting the notebook cascades remaining conversations
+        try await store.deleteNotebook(id: nb1.id)
+        #expect(try await store.fetchConversation(id: convRecentUnpinned.id) == nil)
+    }
+
+    @Test("Schema migration v1 -> v2 upgrades an existing on-disk v1 vault cleanly and idempotently")
+    func schemaMigrationV1ToV2OnSimulatedV1Database() async throws {
+        let vaultURL = try makeTempVaultURL(prefix: "oln-migration-v1-v2")
+        defer { try? FileManager.default.removeItem(at: vaultURL) }
+
+        let dbURL = vaultURL.appendingPathComponent("state/knowledge.sqlite")
+        let legacyNotebookID = ULID.generate()
+        let legacySourceID = ULID.generate()
+        let baseDate = Date(timeIntervalSince1970: 1_755_000_000)
+
+        // 1. Construct a genuine v1 SQLite database on disk (user_version = 1, NO project_id, NO v2 tables)
+        do {
+            let v1Conn = try SQLiteConnection(path: dbURL.path, configuration: .canonicalDefault)
+            defer { v1Conn.close() }
+
+            try v1Conn.inTransaction { conn in
+                try conn.execute(
+                    """
+                    CREATE TABLE notebooks (
+                        id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        vault_rel_path TEXT NOT NULL,
+                        default_target_retention REAL NOT NULL,
+                        daily_new_card_limit INTEGER NOT NULL,
+                        strict_grounding_mode TEXT NOT NULL,
+                        include_user_notes_in_rag INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE sources (
+                        id TEXT PRIMARY KEY,
+                        notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+                        canonical_url TEXT NOT NULL,
+                        title TEXT NOT NULL,
+                        source_type TEXT NOT NULL,
+                        trust_tier TEXT NOT NULL,
+                        version_mode TEXT NOT NULL,
+                        pinned_ref TEXT,
+                        current_snapshot_id TEXT,
+                        etag TEXT,
+                        last_modified TEXT,
+                        status TEXT NOT NULL,
+                        is_selected_for_qa INTEGER NOT NULL DEFAULT 1,
+                        extraction_tier INTEGER,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+                try conn.run(
+                    """
+                    INSERT INTO notebooks (
+                        id, slug, title, vault_rel_path,
+                        default_target_retention, daily_new_card_limit,
+                        strict_grounding_mode, include_user_notes_in_rag,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    bindings: [
+                        .ulid(legacyNotebookID),
+                        .text("v1-legacy-notebook"),
+                        .text("Legacy v1 Notebook"),
+                        .text("notebooks/v1-legacy-notebook"),
+                        .real(0.90),
+                        .int(15),
+                        .text(StrictGroundingMode.allSources.rawValue),
+                        .bool(false),
+                        .date(baseDate),
+                        .date(baseDate)
+                    ]
+                )
+                try conn.run(
+                    """
+                    INSERT INTO sources (
+                        id, notebook_id, canonical_url, title, source_type, trust_tier,
+                        version_mode, status, is_selected_for_qa, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """,
+                    bindings: [
+                        .ulid(legacySourceID),
+                        .ulid(legacyNotebookID),
+                        .text("https://docs.swift.org/v1"),
+                        .text("Legacy v1 Source"),
+                        .text(SourceType.llmsTxt.rawValue),
+                        .text(CorpusTrustTier.pinnedAuthoritative.rawValue),
+                        .text(VersionMode.rollingLatest.rawValue),
+                        .text(SourceStatus.active.rawValue),
+                        .bool(true),
+                        .date(baseDate),
+                        .date(baseDate)
+                    ]
+                )
+                try conn.setUserVersion(1)
+            }
+            #expect(try v1Conn.userVersion() == 1)
+            #expect(try !v1Conn.tableNames().contains("projects"))
+            #expect(try !v1Conn.tableNames().contains("conversations"))
+        }
+
+        // 2. Open the v1 database with SQLiteKnowledgeStore -> automatic v1 -> v2 migration!
+        let migratedStore = try SQLiteKnowledgeStore(databaseURL: dbURL)
+        #expect(try await migratedStore.schemaVersion() == 2)
+        let tables = try await migratedStore.tableNames()
+        #expect(tables.contains("projects"))
+        #expect(tables.contains("conversations"))
+        #expect(tables.contains("conversation_messages"))
+
+        // Existing v1 notebook and source must be 100% preserved with `projectID == nil`
+        var legacyNotebook = try #require(try await migratedStore.fetchNotebook(id: legacyNotebookID))
+        #expect(legacyNotebook.title == "Legacy v1 Notebook")
+        #expect(legacyNotebook.projectID == nil)
+        #expect(try await migratedStore.fetchSource(id: legacySourceID)?.title == "Legacy v1 Source")
+
+        // New v2 features must work seamlessly on migrated rows
+        let migratedProject = Project(
+            slug: "upgraded-project",
+            name: "Upgraded Project",
+            iconName: "cpu",
+            accentColorHex: "#3B82F6"
+        )
+        try await migratedStore.createProject(migratedProject)
+        legacyNotebook.projectID = migratedProject.id
+        try await migratedStore.updateNotebook(legacyNotebook)
+        #expect(try await migratedStore.listNotebooks(projectID: migratedProject.id).map(\.id) == [legacyNotebookID])
+
+        let conv = Conversation(
+            notebookID: legacyNotebookID,
+            projectID: migratedProject.id,
+            title: "Post-Migration Thread"
+        )
+        try await migratedStore.createConversation(conv)
+        try await migratedStore.appendConversationMessage(
+            ConversationMessage(
+                conversationID: conv.id,
+                role: .user,
+                contentMarkdown: "Testing persistence after v1 -> v2 migration."
+            )
+        )
+        await migratedStore.close()
+
+        // 3. Reopening a second time is strictly idempotent and retains migrated data
+        let reopened = try SQLiteKnowledgeStore(databaseURL: dbURL)
+        #expect(try await reopened.schemaVersion() == 2)
+        #expect(try await reopened.fetchNotebook(id: legacyNotebookID)?.projectID == migratedProject.id)
+        #expect(try await reopened.listConversationMessages(conversationID: conv.id).count == 1)
+        await reopened.close()
+    }
 }

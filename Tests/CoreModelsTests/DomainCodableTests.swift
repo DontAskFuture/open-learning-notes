@@ -339,4 +339,129 @@ struct DomainCodableTests {
         )
         #expect(try roundTrip(inboxReq) == inboxReq)
     }
+
+    @Test("Project, Notebook.projectID, Conversation, ConversationMessage & v2 DTOs round-trip (100% backward-compatible)")
+    func projectAndConversationCodableRoundTrip() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+
+        let project = Project(
+            slug: "systems-engineering",
+            name: "Systems Engineering",
+            summary: "Concurrency, SQLite internals, and sandboxing.",
+            iconName: "cpu",
+            accentColorHex: "#3B82F6",
+            isArchived: false,
+            sortOrder: 1,
+            createdAt: now,
+            updatedAt: now
+        )
+        #expect(try roundTrip(project) == project)
+
+        let projectDTO = ProjectDTO(project: project, notebookCount: 2)
+        #expect(try roundTrip(projectDTO) == projectDTO)
+
+        let createProjectReq = CreateProjectRequestDTO(
+            name: "AI & Local Retrieval",
+            summary: "Hybrid FTS5 + SIMD RRF.",
+            iconName: "sparkles",
+            accentColorHex: "#10B981"
+        )
+        #expect(try roundTrip(createProjectReq) == createProjectReq)
+
+        let assignedNotebook = Notebook(
+            projectID: project.id,
+            slug: "swift-concurrency",
+            title: "Swift Concurrency",
+            vaultRelPath: "notebooks/swift-concurrency",
+            createdAt: now,
+            updatedAt: now
+        )
+        #expect(try roundTrip(assignedNotebook) == assignedNotebook)
+        #expect(assignedNotebook.projectID == project.id)
+
+        // Verify legacy v1 Notebook JSON without `projectID` key decodes cleanly as `projectID == nil`
+        let legacyJSON = """
+        {
+          "id": "\(ULID.generate().canonicalString)",
+          "slug": "legacy-nb",
+          "title": "Legacy Notebook",
+          "vaultRelPath": "notebooks/legacy-nb",
+          "defaultTargetRetention": 0.9,
+          "dailyNewCardLimit": 15,
+          "strictGroundingMode": "all_sources",
+          "includeUserNotesInRAG": false,
+          "createdAt": 1760000000000,
+          "updatedAt": 1760000000000
+        }
+        """
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .millisecondsSince1970
+        let decodedLegacy = try decoder.decode(Notebook.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.projectID == nil)
+        #expect(decodedLegacy.slug == "legacy-nb")
+
+        let sourceID = ULID.generate()
+        let snapshotID = ULID.generate()
+        let chunkID = ULID.generate()
+        let chip = CitationChip(
+            citationKey: "C1",
+            chunkID: chunkID,
+            sourceID: sourceID,
+            snapshotID: snapshotID,
+            sourceTitle: "Swift 6 Concurrency Reference",
+            headingPath: "Swift Concurrency > Actor Isolation & Reentrancy",
+            trustTier: .pinnedAuthoritative,
+            charStart: 42,
+            charEnd: 188,
+            pageNumber: nil,
+            verbatimExcerpt: "Swift actors remain reentrant across await suspension points.",
+            anchorStatus: .intact
+        )
+
+        let conversation = Conversation(
+            notebookID: assignedNotebook.id,
+            projectID: project.id,
+            title: "Actor Reentrancy & Suspension Invariants",
+            providerKind: .claudeCode,
+            modelID: "claude-sonnet",
+            groundingMode: .pinnedOnly,
+            selectedSourceIDs: [sourceID],
+            providerSessionID: "sess-abc-123",
+            isPinned: true,
+            messageCount: 2,
+            lastMessagePreview: "Actors remain reentrant across await suspension points.",
+            createdAt: now,
+            updatedAt: now.addingTimeInterval(30)
+        )
+        #expect(try roundTrip(conversation) == conversation)
+
+        let convDTO = ConversationDTO(conversation: conversation)
+        #expect(try roundTrip(convDTO) == convDTO)
+
+        let message = ConversationMessage(
+            conversationID: conversation.id,
+            role: .assistant,
+            contentMarkdown: "Actors remain reentrant across await suspension points [C1].",
+            groundingMode: .pinnedOnly,
+            providerLabel: "Claude Code · claude-sonnet",
+            railLatencyMs: 11,
+            totalLatencyMs: 1450,
+            retrievedChips: [chip],
+            verifiedCitations: [chip],
+            warningMessage: nil,
+            createdAt: now.addingTimeInterval(30)
+        )
+        #expect(try roundTrip(message) == message)
+
+        let msgDTO = ConversationMessageDTO(message: message)
+        #expect(try roundTrip(msgDTO) == msgDTO)
+
+        let startReq = StartRunRequestDTO(
+            notebookID: assignedNotebook.id,
+            conversationID: conversation.id,
+            prompt: "Explain actor reentrancy",
+            groundingMode: .pinnedOnly
+        )
+        #expect(try roundTrip(startReq) == startReq)
+    }
 }

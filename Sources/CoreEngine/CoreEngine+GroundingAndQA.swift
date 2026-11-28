@@ -68,78 +68,7 @@ extension OpenLearningCoreEngine {
     // MARK: - Grounded Q&A Runs (`CoreEngineAPIProtocol` + `seq`-Resumable Stream)
 
     public func startGroundedRun(_ request: StartRunRequestDTO) async throws -> StartRunResponseDTO {
-        let clock = ContinuousClock()
-        let start = clock.now
-
-        let notebook = try await requireNotebook(id: request.notebookID)
-        let effectiveMode = request.groundingMode ?? notebook.strictGroundingMode
-        let effectiveIncludeNotes = notebook.includeUserNotesInRAG
-
-        // 1. Instant local retrieval (<30 ms) for Pre-Answer Grounding Rail
-        let searchQuery = try await buildHybridSearchQuery(
-            notebookID: request.notebookID,
-            queryText: request.prompt,
-            groundingMode: effectiveMode,
-            includeUserNotes: effectiveIncludeNotes,
-            explicitSelectedSourceIDs: request.selectedSourceIDs.map(Set.init),
-            limit: 8
-        )
-        let queryEmbedding = try await embedder.embed(text: request.prompt)
-        let hits = try await searchIndex.hybridSearch(searchQuery, queryEmbedding: queryEmbedding)
-        cacheSearchHits(hits)
-
-        let retrievalLatencyMs = Self.durationMillisecondsDouble(clock.now - start)
-        let builtPrompt = ModeAPromptBuilder.buildGroundedPrompt(
-            question: request.prompt,
-            hits: hits,
-            groundingMode: effectiveMode
-        )
-        let initialRail = builtPrompt.orderedCitationKeys.compactMap { builtPrompt.citationMap[$0] }
-
-        // 2. Persist initial `LLMRun` and seed server-buffered `RunEventBroker`
-        let runID = ULID.generate()
-        let turnID = UUID()
-        let (providerKind, resolvedModelID) = await resolveProviderForTurn(
-            requestedProvider: request.providerKind,
-            requestedModelID: request.modelID
-        )
-
-        let initialRun = LLMRun(
-            id: runID,
-            notebookID: request.notebookID,
-            providerKind: providerKind,
-            modelID: resolvedModelID ?? "default",
-            status: .running,
-            lastSeq: 1,
-            promptSummary: String(request.prompt.prefix(160))
-        )
-        try await knowledgeStore.upsertLLMRun(initialRun)
-
-        await runBroker.createRun(runID: runID, turnID: turnID, providerKind: providerKind)
-        await runBroker.append(runID: runID, payload: .groundingRail(initialRail))
-
-        // 3. Launch detached execution task streaming Mode A CLI/BYOK tokens -> broker -> SQLite telemetry
-        let task = Task { [weak self] in
-            guard let self else { return }
-            await self.executeGroundedRunBackground(
-                runID: runID,
-                turnID: turnID,
-                request: request,
-                providerKind: providerKind,
-                modelID: resolvedModelID,
-                groundingMode: effectiveMode,
-                hits: hits,
-                builtPrompt: builtPrompt,
-                initialRun: initialRun
-            )
-        }
-        await runBroker.attachTask(runID: runID, task: task, turnID: turnID, providerKind: providerKind)
-
-        return StartRunResponseDTO(
-            runID: runID,
-            initialGroundingRail: initialRail,
-            retrievalLatencyMs: retrievalLatencyMs
-        )
+        try await startGroundedRunInternal(request, includeNotesOverride: nil)
     }
 
     public nonisolated func streamRunEvents(
@@ -164,7 +93,8 @@ extension OpenLearningCoreEngine {
 
     /// Convenience streaming entry point for `OpenLearningNotesApp`: starts a grounded run
     /// (with instant `<30 ms` Pre-Answer Grounding Rail, Mode A CLI/BYOK streaming, `[C#]` validation,
-    /// and graceful offline grounded fallback) and streams `GroundedAnswerEvent` from `seq = 1`.
+    /// graceful offline grounded fallback, and optional durable `Conversation` persistence)
+    /// and streams `GroundedAnswerEvent` from `seq = 1`.
     public nonisolated func askGroundedQuestion(
         notebookID: ULID,
         question: String,
@@ -174,12 +104,12 @@ extension OpenLearningCoreEngine {
         groundingMode: StrictGroundingMode? = nil,
         includeNotes: Bool? = nil,
         selectedSourceIDs: [ULID]? = nil,
-        sessionID: String? = nil
+        sessionID: String? = nil,
+        conversationID: ULID? = nil
     ) -> AsyncThrowingStream<GroundedAnswerEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    // Optionally honor per-call includeNotes override via StartRunRequestDTO + temporary flag
                     let effectiveEffort: ReasoningEffort
                     if let effort {
                         effectiveEffort = effort
@@ -189,6 +119,7 @@ extension OpenLearningCoreEngine {
                     let startResponse = try await self.startGroundedRunInternal(
                         StartRunRequestDTO(
                             notebookID: notebookID,
+                            conversationID: conversationID,
                             prompt: question,
                             providerKind: providerKind,
                             modelID: modelID,
@@ -269,6 +200,52 @@ extension OpenLearningCoreEngine {
         }
 
         throw DomainError.entityNotFound(entity: "SourceChunk", id: chunkID.canonicalString)
+    }
+
+    /// Resolves a `CitationChip` directly (e.g. from persisted `ConversationMessage` history after app restart)
+    /// without requiring an in-memory chunk cache entry.
+    public func resolveCitation(chip: CitationChip) async throws -> ResolvedCitation {
+        if chip.trustTier == .userNote {
+            let noteDoc = try await loadNoteContent(noteID: chip.sourceID)
+            return ResolvedCitation(
+                chunkID: chip.chunkID,
+                sourceID: chip.sourceID,
+                snapshotID: chip.snapshotID,
+                sourceTitle: noteDoc.note.title,
+                canonicalURL: noteDoc.note.fileRelPath,
+                sourceType: .localMarkdown,
+                trustTier: .userNote,
+                headingPath: chip.headingPath,
+                charStart: chip.charStart,
+                charEnd: chip.charEnd,
+                pageNumber: chip.pageNumber,
+                excerpt: chip.verbatimExcerpt,
+                snapshotMarkdown: noteDoc.bodyMarkdown,
+                anchorStatus: chip.anchorStatus
+            )
+        }
+
+        let source = try await requireSource(id: chip.sourceID)
+        let markdown = try await loadSourceSnapshotMarkdown(
+            sourceID: chip.sourceID,
+            snapshotID: chip.snapshotID
+        )
+        return ResolvedCitation(
+            chunkID: chip.chunkID,
+            sourceID: source.id,
+            snapshotID: chip.snapshotID,
+            sourceTitle: source.title,
+            canonicalURL: source.canonicalURL,
+            sourceType: source.sourceType,
+            trustTier: source.trustTier,
+            headingPath: chip.headingPath,
+            charStart: chip.charStart,
+            charEnd: chip.charEnd,
+            pageNumber: chip.pageNumber,
+            excerpt: chip.verbatimExcerpt,
+            snapshotMarkdown: markdown,
+            anchorStatus: chip.anchorStatus
+        )
     }
 
     /// Resolves a durable W3C `SourceAnchor` ID to its full source snapshot and exact highlight offsets.
@@ -422,21 +399,44 @@ extension OpenLearningCoreEngine {
         _ request: StartRunRequestDTO,
         includeNotesOverride: Bool?
     ) async throws -> StartRunResponseDTO {
-        guard let includeNotesOverride else {
-            return try await startGroundedRun(request)
-        }
-
         let clock = ContinuousClock()
         let start = clock.now
 
         let notebook = try await requireNotebook(id: request.notebookID)
         let effectiveMode = request.groundingMode ?? notebook.strictGroundingMode
+        let effectiveIncludeNotes = includeNotesOverride ?? notebook.includeUserNotesInRAG
 
+        let (providerKind, resolvedModelID) = await resolveProviderForTurn(
+            requestedProvider: request.providerKind,
+            requestedModelID: request.modelID
+        )
+
+        // Persist user prompt immediately & auto-title when bound to a durable Conversation
+        var effectiveSessionID = request.sessionID
+        let userTimestamp: Date
+        if let conversationID = request.conversationID {
+            let recorded = try await recordConversationUserTurn(
+                conversationID: conversationID,
+                prompt: request.prompt,
+                groundingMode: effectiveMode,
+                providerKind: providerKind,
+                modelID: resolvedModelID,
+                selectedSourceIDs: request.selectedSourceIDs
+            )
+            if effectiveSessionID == nil {
+                effectiveSessionID = recorded.conversation.providerSessionID
+            }
+            userTimestamp = recorded.userTimestamp
+        } else {
+            userTimestamp = Date()
+        }
+
+        // 1. Instant local retrieval (<30 ms) for Pre-Answer Grounding Rail
         let searchQuery = try await buildHybridSearchQuery(
             notebookID: request.notebookID,
             queryText: request.prompt,
             groundingMode: effectiveMode,
-            includeUserNotes: includeNotesOverride,
+            includeUserNotes: effectiveIncludeNotes,
             explicitSelectedSourceIDs: request.selectedSourceIDs.map(Set.init),
             limit: 8
         )
@@ -445,6 +445,7 @@ extension OpenLearningCoreEngine {
         cacheSearchHits(hits)
 
         let retrievalLatencyMs = Self.durationMillisecondsDouble(clock.now - start)
+        let railLatencyMsInt = max(0, Int(retrievalLatencyMs.rounded()))
         let builtPrompt = ModeAPromptBuilder.buildGroundedPrompt(
             question: request.prompt,
             hits: hits,
@@ -452,12 +453,9 @@ extension OpenLearningCoreEngine {
         )
         let initialRail = builtPrompt.orderedCitationKeys.compactMap { builtPrompt.citationMap[$0] }
 
+        // 2. Persist initial `LLMRun` and seed server-buffered `RunEventBroker`
         let runID = ULID.generate()
         let turnID = UUID()
-        let (providerKind, resolvedModelID) = await resolveProviderForTurn(
-            requestedProvider: request.providerKind,
-            requestedModelID: request.modelID
-        )
 
         let initialRun = LLMRun(
             id: runID,
@@ -473,17 +471,22 @@ extension OpenLearningCoreEngine {
         await runBroker.createRun(runID: runID, turnID: turnID, providerKind: providerKind)
         await runBroker.append(runID: runID, payload: .groundingRail(initialRail))
 
+        // 3. Launch detached execution task streaming Mode A CLI/BYOK tokens -> broker -> SQLite telemetry
         let task = Task { [weak self] in
             guard let self else { return }
             await self.executeGroundedRunBackground(
                 runID: runID,
                 turnID: turnID,
                 request: request,
+                effectiveSessionID: effectiveSessionID,
                 providerKind: providerKind,
                 modelID: resolvedModelID,
                 groundingMode: effectiveMode,
                 hits: hits,
                 builtPrompt: builtPrompt,
+                initialRail: initialRail,
+                railLatencyMs: railLatencyMsInt,
+                userTimestamp: userTimestamp,
                 initialRun: initialRun
             )
         }
@@ -500,11 +503,15 @@ extension OpenLearningCoreEngine {
         runID: ULID,
         turnID: UUID,
         request: StartRunRequestDTO,
+        effectiveSessionID: String?,
         providerKind: ProviderKind,
         modelID: String?,
         groundingMode: StrictGroundingMode,
         hits: [HybridSearchHit],
         builtPrompt: BuiltGroundedPrompt,
+        initialRail: [CitationChip],
+        railLatencyMs: Int,
+        userTimestamp: Date,
         initialRun: LLMRun
     ) async {
         let clock = ContinuousClock()
@@ -517,6 +524,25 @@ extension OpenLearningCoreEngine {
             await runBroker.append(runID: runID, payload: .textDelta(refusal))
             await runBroker.append(runID: runID, payload: .citationsVerified([]))
             let durationMs = Self.durationMilliseconds(clock.now - start)
+
+            if let conversationID = request.conversationID {
+                await recordConversationAssistantTurn(
+                    conversationID: conversationID,
+                    contentMarkdown: refusal,
+                    groundingMode: groundingMode,
+                    providerKind: providerKind,
+                    modelID: modelID,
+                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: modelID),
+                    railLatencyMs: railLatencyMs,
+                    totalLatencyMs: durationMs,
+                    retrievedChips: initialRail,
+                    verifiedCitations: [],
+                    warningMessage: nil,
+                    providerSessionID: effectiveSessionID,
+                    userTimestamp: userTimestamp
+                )
+            }
+
             await runBroker.append(runID: runID, payload: .completed(usage: nil, durationMs: durationMs))
             await runBroker.finish(runID: runID)
 
@@ -530,7 +556,7 @@ extension OpenLearningCoreEngine {
         let turnRequest = TurnRequest(
             turnID: turnID,
             notebookID: request.notebookID,
-            sessionID: request.sessionID,
+            sessionID: effectiveSessionID,
             modelID: modelID,
             effort: request.effort,
             trustMode: .closedWorldNoTools,
@@ -541,6 +567,9 @@ extension OpenLearningCoreEngine {
         var accumulatedText = ""
         var finalUsage: TokenUsage?
         var completedDurationMs: Int?
+        var capturedSessionID = effectiveSessionID
+        var resolvedActiveModel = modelID
+        var warningMessages: [String] = []
 
         do {
             let stream = try await orchestrator.executeInteractiveTurn(
@@ -551,9 +580,13 @@ extension OpenLearningCoreEngine {
             for try await event in stream {
                 try Task.checkCancellation()
                 switch event {
-                case .sessionInitialized(_, let activeModel):
+                case .sessionInitialized(let sid, let activeModel):
+                    if !sid.isEmpty {
+                        capturedSessionID = sid
+                    }
                     if let activeModel, !activeModel.isEmpty {
                         runRecord.modelID = activeModel
+                        resolvedActiveModel = activeModel
                     }
                 case .thinkingDelta(let delta):
                     await runBroker.append(runID: runID, payload: .thinkingDelta(delta))
@@ -562,19 +595,25 @@ extension OpenLearningCoreEngine {
                     await runBroker.append(runID: runID, payload: .textDelta(delta))
                 case .toolActivity(let name, _, let allowed):
                     if !allowed {
+                        let msg = "Blocked unauthorized tool attempt '\(name)' under Mode A lockdown."
+                        warningMessages.append(msg)
                         await runBroker.append(
                             runID: runID,
                             payload: .warning(
                                 code: "blocked_tool_call",
-                                message: "Blocked unauthorized tool attempt '\(name)' under Mode A lockdown."
+                                message: msg
                             )
                         )
                     }
                 case .warning(let code, let message):
+                    warningMessages.append(message)
                     await runBroker.append(runID: runID, payload: .warning(code: code, message: message))
                 case .structuredOutput:
                     break
-                case .completed(_, let usage, let durationMs):
+                case .completed(let sid, let usage, let durationMs):
+                    if let sid, !sid.isEmpty {
+                        capturedSessionID = sid
+                    }
                     finalUsage = usage
                     completedDurationMs = durationMs
                 }
@@ -587,11 +626,13 @@ extension OpenLearningCoreEngine {
             )
 
             if !validation.strippedInvalidKeys.isEmpty {
+                let msg = "Removed unverified citation tags: \(validation.strippedInvalidKeys.joined(separator: ", "))"
+                warningMessages.append(msg)
                 await runBroker.append(
                     runID: runID,
                     payload: .warning(
                         code: "stripped_invalid_citations",
-                        message: "Removed unverified citation tags: \(validation.strippedInvalidKeys.joined(separator: ", "))"
+                        message: msg
                     )
                 )
             }
@@ -605,6 +646,25 @@ extension OpenLearningCoreEngine {
             }
 
             let elapsedMs = completedDurationMs ?? Self.durationMilliseconds(clock.now - start)
+
+            if let conversationID = request.conversationID {
+                await recordConversationAssistantTurn(
+                    conversationID: conversationID,
+                    contentMarkdown: validation.sanitizedText,
+                    groundingMode: groundingMode,
+                    providerKind: providerKind,
+                    modelID: resolvedActiveModel,
+                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: resolvedActiveModel),
+                    railLatencyMs: railLatencyMs,
+                    totalLatencyMs: elapsedMs,
+                    retrievedChips: initialRail,
+                    verifiedCitations: validation.verifiedChips,
+                    warningMessage: warningMessages.isEmpty ? nil : warningMessages.joined(separator: "\n"),
+                    providerSessionID: capturedSessionID,
+                    userTimestamp: userTimestamp
+                )
+            }
+
             await runBroker.append(runID: runID, payload: .completed(usage: finalUsage, durationMs: elapsedMs))
             await runBroker.finish(runID: runID)
 
@@ -623,15 +683,43 @@ extension OpenLearningCoreEngine {
             if accumulatedText.isEmpty && Self.isProviderUnconfiguredError(error) {
                 await emitOfflineGroundedFallback(
                     runID: runID,
+                    conversationID: request.conversationID,
                     question: request.prompt,
                     builtPrompt: builtPrompt,
+                    initialRail: initialRail,
+                    railLatencyMs: railLatencyMs,
+                    providerKind: providerKind,
+                    modelID: resolvedActiveModel,
                     groundingMode: groundingMode,
                     reason: error.localizedDescription,
                     start: start,
                     clock: clock,
+                    userTimestamp: userTimestamp,
                     runRecord: runRecord
                 )
                 return
+            }
+
+            if let conversationID = request.conversationID {
+                let elapsedMs = Self.durationMilliseconds(clock.now - start)
+                let fallbackContent = accumulatedText.isEmpty
+                    ? "Unable to complete grounded answer: \(error.localizedDescription)"
+                    : accumulatedText
+                await recordConversationAssistantTurn(
+                    conversationID: conversationID,
+                    contentMarkdown: fallbackContent,
+                    groundingMode: groundingMode,
+                    providerKind: providerKind,
+                    modelID: resolvedActiveModel,
+                    providerLabel: Self.providerDisplayLabel(providerKind: providerKind, modelID: resolvedActiveModel),
+                    railLatencyMs: railLatencyMs,
+                    totalLatencyMs: elapsedMs,
+                    retrievedChips: initialRail,
+                    verifiedCitations: [],
+                    warningMessage: error.localizedDescription,
+                    providerSessionID: capturedSessionID,
+                    userTimestamp: userTimestamp
+                )
             }
 
             await runBroker.append(runID: runID, payload: .failed(message: error.localizedDescription))
@@ -647,20 +735,27 @@ extension OpenLearningCoreEngine {
 
     private func emitOfflineGroundedFallback(
         runID: ULID,
+        conversationID: ULID?,
         question: String,
         builtPrompt: BuiltGroundedPrompt,
+        initialRail: [CitationChip],
+        railLatencyMs: Int,
+        providerKind: ProviderKind,
+        modelID: String?,
         groundingMode: StrictGroundingMode,
         reason: String,
         start: ContinuousClock.Instant,
         clock: ContinuousClock,
+        userTimestamp: Date,
         runRecord initialRecord: LLMRun
     ) async {
         var runRecord = initialRecord
+        let fallbackWarning = "No authenticated LLM provider is active (\(reason)). Showing local grounded excerpts from your sources. Configure Claude Code, Antigravity, or a Direct API key in Settings for AI synthesis."
         await runBroker.append(
             runID: runID,
             payload: .warning(
                 code: "offline_grounded_fallback",
-                message: "No authenticated LLM provider is active (\(reason)). Showing local grounded excerpts from your sources. Configure Claude Code, Antigravity, or a Direct API key in Settings for AI synthesis."
+                message: fallbackWarning
             )
         )
 
@@ -689,6 +784,29 @@ extension OpenLearningCoreEngine {
             await runBroker.append(runID: runID, payload: .beyondSourcesWarning(isBeyondSources: true))
         }
         let elapsedMs = Self.durationMilliseconds(clock.now - start)
+
+        if let conversationID {
+            await recordConversationAssistantTurn(
+                conversationID: conversationID,
+                contentMarkdown: synthesisText,
+                groundingMode: groundingMode,
+                providerKind: providerKind,
+                modelID: modelID,
+                providerLabel: Self.providerDisplayLabel(
+                    providerKind: providerKind,
+                    modelID: modelID,
+                    isOfflineFallback: true
+                ),
+                railLatencyMs: railLatencyMs,
+                totalLatencyMs: elapsedMs,
+                retrievedChips: initialRail,
+                verifiedCitations: topChips,
+                warningMessage: fallbackWarning,
+                providerSessionID: nil,
+                userTimestamp: userTimestamp
+            )
+        }
+
         await runBroker.append(runID: runID, payload: .completed(usage: nil, durationMs: elapsedMs))
         await runBroker.finish(runID: runID)
 
