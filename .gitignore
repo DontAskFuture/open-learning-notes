@@ -1,0 +1,32 @@
+# Swift Package Manager & Xcode
+.build/
+.swiftpm/
+Package.resolved
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Local Vault Caches & Scratch Data
+.cache/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl.tmp
+
+# Build / Packaging Artifacts
+dist/
+*.dmg
+*.zip
+*.pkg
+*.dSYM/
+
+# Environment & Local Overrides
+.env
+.env.local
