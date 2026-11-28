@@ -278,35 +278,61 @@ struct MasteryGraphView: View {
                 )
             }
 
-            let nodeByRef = Dictionary(uniqueKeysWithValues: layout.nodes.map { ($0.ref, $0) })
+            struct PendingEdgeLabel {
+                let pos: CGPoint
+                let text: String
+                let color: Color
+            }
 
-            // 1. Draw Typed Directed Edges
+            let nodeByRef = Dictionary(uniqueKeysWithValues: layout.nodes.map { ($0.ref, $0) })
+            let halfW = (nodeWidth * s) / 2.0
+            let halfH = (nodeHeight * s) / 2.0
+            var pendingLabels: [PendingEdgeLabel] = []
+
+            // 1. Pass 1 — Draw ALL Typed Directed Edges & Arrowheads
             for edge in layout.edges {
                 guard let fromNode = nodeByRef[edge.from],
                       let toNode = nodeByRef[edge.to] else { continue }
 
                 let dimmed = fromNode.isDimmed && toNode.isDimmed
-                let edgeColor = colorForEdge(edge.edgeType).opacity(dimmed ? 0.16 : 0.78)
+                let edgeColor = colorForEdge(edge.edgeType).opacity(dimmed ? 0.16 : 0.82)
                 let start = toScreen(fromNode.position)
                 let end = toScreen(toNode.position)
 
-                // Trim endpoints to node box boundaries for crisp arrowheads
-                let (p0, p3) = trimEdgeEndpoints(from: start, to: end, halfW: (nodeWidth * s) / 2.0 + 4, halfH: (nodeHeight * s) / 2.0 + 4)
+                // Compute smooth monotonic anchor ports & Bezier control points (zero overshoot!)
+                let p0: CGPoint
+                let p3: CGPoint
+                let c1: CGPoint
+                let c2: CGPoint
+                let isNearVertical = abs(end.x - start.x) < halfW * 0.75
+
+                if isNearVertical {
+                    // Vertical stack connection (top-center <-> bottom-center)
+                    let goingDown = end.y >= start.y
+                    p0 = CGPoint(x: start.x, y: start.y + (goingDown ? halfH + 3 * s : -(halfH + 3 * s)))
+                    p3 = CGPoint(x: end.x, y: end.y + (goingDown ? -(halfH + 4 * s) : halfH + 4 * s))
+                    let dy = abs(p3.y - p0.y) * 0.45
+                    c1 = CGPoint(x: p0.x, y: p0.y + (goingDown ? dy : -dy))
+                    c2 = CGPoint(x: p3.x, y: p3.y + (goingDown ? -dy : dy))
+                } else if end.x >= start.x {
+                    // Forward left-to-right flow (e.g. prerequisite_of): exact right-center -> left-center
+                    p0 = CGPoint(x: start.x + halfW + 2 * s, y: start.y)
+                    p3 = CGPoint(x: end.x - halfW - 4 * s, y: end.y)
+                    let dx = max(32 * s, abs(p3.x - p0.x) * 0.45)
+                    c1 = CGPoint(x: p0.x + dx, y: p0.y)
+                    c2 = CGPoint(x: p3.x - dx, y: p3.y)
+                } else {
+                    // Backward right-to-left flow (e.g. contrasts_with across layers): left-center -> right-center
+                    p0 = CGPoint(x: start.x - halfW - 2 * s, y: start.y)
+                    p3 = CGPoint(x: end.x + halfW + 4 * s, y: end.y)
+                    let dx = max(32 * s, abs(p3.x - p0.x) * 0.45)
+                    c1 = CGPoint(x: p0.x - dx, y: p0.y)
+                    c2 = CGPoint(x: p3.x + dx, y: p3.y)
+                }
 
                 var path = Path()
                 path.move(to: p0)
-                if edge.controlPoints.count == 4 {
-                    let c1 = toScreen(edge.controlPoints[1])
-                    let c2 = toScreen(edge.controlPoints[2])
-                    path.addCurve(to: p3, control1: c1, control2: c2)
-                } else {
-                    let midX = (p0.x + p3.x) / 2.0
-                    path.addCurve(
-                        to: p3,
-                        control1: CGPoint(x: midX, y: p0.y),
-                        control2: CGPoint(x: midX, y: p3.y)
-                    )
-                }
+                path.addCurve(to: p3, control1: c1, control2: c2)
 
                 let dash: [CGFloat] = (edge.isDashed || edge.edgeType == .contrastsWith || edge.edgeType == .contradicts)
                     ? [6 * s, 4 * s]
@@ -315,39 +341,48 @@ struct MasteryGraphView: View {
                 context.stroke(
                     path,
                     with: .color(edgeColor),
-                    style: StrokeStyle(lineWidth: max(1.2, 2.0 * s), lineCap: .round, dash: dash)
+                    style: StrokeStyle(lineWidth: max(1.3, 2.0 * s), lineCap: .round, dash: dash)
                 )
 
-                // Arrowhead at p3
-                let prevCtrl = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[2]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p3.y)
-                drawArrowhead(in: &context, tip: p3, from: prevCtrl, color: edgeColor, scale: s)
+                // Arrowhead aligned smoothly with incoming tangent (c2 -> p3)
+                drawArrowhead(in: &context, tip: p3, from: c2, color: edgeColor, scale: s)
 
-                // Edge type label when zoomed sufficiently (positioned along curve with backdrop to prevent overlap)
                 if s >= 0.72 && !dimmed {
-                    let isNearVertical = abs(p0.x - p3.x) < 24 * s
-                    let t: CGFloat = isNearVertical ? 0.50 : ((edge.edgeType == .contrastsWith || edge.edgeType == .contradicts) ? 0.68 : 0.44)
-                    let c1 = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[1]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p0.y)
-                    let c2 = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[2]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p3.y)
+                    let t: CGFloat = isNearVertical ? 0.50 : ((edge.edgeType == .contrastsWith || edge.edgeType == .contradicts) ? 0.66 : 0.46)
                     let pt = cubicBezierPoint(p0: p0, c1: c1, c2: c2, p3: p3, t: t)
                     let labelPos = CGPoint(x: pt.x, y: isNearVertical ? pt.y : pt.y - 10 * s)
-                    let resolvedLabel = context.resolve(
-                        Text(OLNTheme.label(for: edge.edgeType))
-                            .font(.system(size: max(8.5, 9.5 * s), weight: .semibold))
-                            .foregroundStyle(edgeColor)
+                    pendingLabels.append(
+                        PendingEdgeLabel(
+                            pos: labelPos,
+                            text: OLNTheme.label(for: edge.edgeType),
+                            color: edgeColor
+                        )
                     )
-                    let textSize = resolvedLabel.measure(in: CGSize(width: 140, height: 24))
-                    let pillRect = CGRect(
-                        x: labelPos.x - textSize.width / 2.0 - 4,
-                        y: labelPos.y - textSize.height / 2.0 - 1.5,
-                        width: textSize.width + 8,
-                        height: textSize.height + 3
-                    )
-                    context.fill(
-                        Path(roundedRect: pillRect, cornerRadius: 4),
-                        with: .color(OLNTheme.editorBackground.opacity(0.90))
-                    )
-                    context.draw(resolvedLabel, at: labelPos, anchor: .center)
                 }
+            }
+
+            // 1b. Pass 2 — Draw ALL Edge Label Pills ON TOP of all stroked edges (zero edge crossings over labels!)
+            for label in pendingLabels {
+                let resolvedLabel = context.resolve(
+                    Text(label.text)
+                        .font(.system(size: max(8.5, 9.5 * s), weight: .semibold))
+                        .foregroundStyle(label.color)
+                )
+                let textSize = resolvedLabel.measure(in: CGSize(width: 150, height: 24))
+                let pillRect = CGRect(
+                    x: label.pos.x - textSize.width / 2.0 - 5,
+                    y: label.pos.y - textSize.height / 2.0 - 2,
+                    width: textSize.width + 10,
+                    height: textSize.height + 4
+                )
+                let pillPath = Path(roundedRect: pillRect, cornerRadius: 4.5)
+                context.fill(pillPath, with: .color(OLNTheme.editorBackground))
+                context.stroke(
+                    pillPath,
+                    with: .color(label.color.opacity(0.28)),
+                    style: StrokeStyle(lineWidth: 0.75)
+                )
+                context.draw(resolvedLabel, at: label.pos, anchor: .center)
             }
 
             // 2. Draw Disciplined 4-Node Ontology Cards (Zero Loose Flashcard Dots!)
@@ -491,31 +526,6 @@ struct MasteryGraphView: View {
             }
             x += spacing
         }
-    }
-
-    private func trimEdgeEndpoints(
-        from start: CGPoint,
-        to end: CGPoint,
-        halfW: CGFloat,
-        halfH: CGFloat
-    ) -> (CGPoint, CGPoint) {
-        let dx = end.x - start.x
-        let dy = end.y - start.y
-        guard abs(dx) > 0.1 || abs(dy) > 0.1 else { return (start, end) }
-
-        func borderInset(vx: CGFloat, vy: CGFloat) -> CGPoint {
-            let tx = abs(vx) > 0.001 ? halfW / abs(vx) : .greatestFiniteMagnitude
-            let ty = abs(vy) > 0.001 ? halfH / abs(vy) : .greatestFiniteMagnitude
-            let t = min(tx, ty)
-            return CGPoint(x: vx * t, y: vy * t)
-        }
-
-        let startDelta = borderInset(vx: dx, vy: dy)
-        let endDelta = borderInset(vx: -dx, vy: -dy)
-        return (
-            CGPoint(x: start.x + startDelta.x, y: start.y + startDelta.y),
-            CGPoint(x: end.x + endDelta.x, y: end.y + endDelta.y)
-        )
     }
 
     private func cubicBezierPoint(p0: CGPoint, c1: CGPoint, c2: CGPoint, p3: CGPoint, t: CGFloat) -> CGPoint {

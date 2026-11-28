@@ -150,7 +150,7 @@ struct UpstreamDiffsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(OLNTheme.fragileCoral.opacity(0.08))
@@ -176,7 +176,7 @@ struct UpstreamDiffsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(OLNTheme.masteredEmerald.opacity(0.08))
@@ -186,6 +186,7 @@ struct UpstreamDiffsView: View {
                             .strokeBorder(OLNTheme.masteredEmerald.opacity(0.30), lineWidth: 0.8)
                     )
                 }
+                .fixedSize(horizontal: false, vertical: true)
 
                 // AI Patch Banner if drafted
                 if let draft = patchDraft {
@@ -343,7 +344,7 @@ struct UpstreamDiffsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(RoundedRectangle(cornerRadius: 7).fill(OLNTheme.fragileCoral.opacity(0.07)))
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -355,9 +356,10 @@ struct UpstreamDiffsView: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(RoundedRectangle(cornerRadius: 7).fill(OLNTheme.masteredEmerald.opacity(0.07)))
                 }
+                .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
