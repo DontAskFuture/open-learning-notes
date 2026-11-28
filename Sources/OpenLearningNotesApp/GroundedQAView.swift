@@ -80,31 +80,14 @@ struct GroundedQAView: View {
                     }
                 }
             } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                    Text(OLNTheme.shortLabel(for: appState.providerSelection.providerKind))
-                        .font(.system(size: 12, weight: .semibold))
-                    Text("· \(appState.providerSelection.effort.rawValue)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(OLNTheme.cardBackground)
+                Label(
+                    "\(OLNTheme.shortLabel(for: appState.providerSelection.providerKind)) · \(appState.providerSelection.effort.rawValue)",
+                    systemImage: "cpu"
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
-                )
+                .font(.system(size: 12, weight: .semibold))
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.borderedButton)
+            .fixedSize()
 
             // Mode A Zero-Tool Shield Badge
             ModeAShieldBadge()

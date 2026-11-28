@@ -164,12 +164,13 @@ struct NotesWorkspaceView: View {
             if let doc = appState.activeNoteDocument {
                 // Editor Header Bar
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Text(doc.note.title)
-                                    .font(.system(size: 16, weight: .bold))
-                                    .lineLimit(1)
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(doc.note.title)
+                                .font(.system(size: 16, weight: .bold))
+                                .lineLimit(1)
+                                .layoutPriority(1)
+                            HStack(spacing: 6) {
                                 PillBadge(text: doc.note.noteType.rawValue.capitalized, tint: OLNTheme.userNotePurple)
                                 PillBadge(text: "TextKit 2", systemImage: "bolt.fill", tint: OLNTheme.masteredEmerald)
                                 if doc.note.stalenessStatus.requiresReview {
@@ -185,16 +186,17 @@ struct NotesWorkspaceView: View {
                                     }
                                     .buttonStyle(.plain)
                                 }
-                            }
-                            HStack(spacing: 8) {
                                 Text(doc.note.fileRelPath)
                                     .font(.system(size: 10.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                                 Text("·")
                                     .foregroundStyle(.tertiary)
                                 Text(appState.noteSaveStatus)
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(OLNTheme.masteredEmerald)
+                                    .fixedSize()
                             }
                         }
 

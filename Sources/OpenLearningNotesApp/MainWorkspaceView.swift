@@ -54,22 +54,9 @@ struct MainWorkspaceView: View {
                 .background(OLNTheme.windowBackground)
         }
         .navigationSplitViewStyle(.balanced)
+        .navigationTitle(appState.selectedSection.title)
+        .navigationSubtitle(appState.activeNotebook?.title ?? "Open Learning Notes")
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                HStack(spacing: 8) {
-                    Text(appState.selectedSection.title)
-                        .font(.headline)
-                    if let nb = appState.activeNotebook {
-                        Text("·")
-                            .foregroundStyle(.tertiary)
-                        Text(nb.title)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
-            }
-
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     appState.showCommandPalette = true

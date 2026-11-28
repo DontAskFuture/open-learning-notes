@@ -192,6 +192,12 @@ final class AppState {
 
     var completedReviewsToday: Int = 0
 
+    // MARK: Automated Screenshot CLI Configuration
+
+    private var screenshotOutputURL: URL?
+    private var screenshotDelaySeconds: Double = 1.5
+    private var hasScheduledScreenshotCapture: Bool = false
+
     // MARK: Computed Helpers
 
     var activeNotebook: Notebook? {
@@ -286,6 +292,14 @@ final class AppState {
                 selectedSection = section
             }
         }
+        if let outIdx = args.firstIndex(of: "--screenshot-out"), outIdx + 1 < args.count {
+            let expanded = (args[outIdx + 1] as NSString).expandingTildeInPath
+            screenshotOutputURL = URL(fileURLWithPath: expanded)
+        }
+        if let delayIdx = args.firstIndex(of: "--screenshot-delay"), delayIdx + 1 < args.count,
+           let parsedDelay = Double(args[delayIdx + 1]), parsedDelay >= 0 {
+            screenshotDelaySeconds = parsedDelay
+        }
     }
 
     // MARK: Boot & Shutdown
@@ -324,14 +338,50 @@ final class AppState {
 
             // Optional CLI demo query trigger for screenshots
             let args = ProcessInfo.processInfo.arguments
+            let hasDemoQuestion: Bool
             if let qIdx = args.firstIndex(of: "--demo-question"), qIdx + 1 < args.count {
                 qaDraftQuestion = args[qIdx + 1]
                 submitQuestion()
+                hasDemoQuestion = true
+            } else {
+                hasDemoQuestion = false
+            }
+
+            // Optional CLI automated NSWindow screenshot capture (`--screenshot-out <path>`)
+            if let outURL = screenshotOutputURL, !hasScheduledScreenshotCapture {
+                hasScheduledScreenshotCapture = true
+                Task { @MainActor [weak self] in
+                    await self?.runAutomatedScreenshotAndExit(outputURL: outURL, waitForQA: hasDemoQuestion)
+                }
             }
         } catch {
             bootError = error.localizedDescription
             isBooting = false
         }
+    }
+
+    private func runAutomatedScreenshotAndExit(outputURL: URL, waitForQA: Bool) async {
+        // When --demo-question is active, wait for streaming Q&A to complete (capped at 8.0s max)
+        if waitForQA {
+            let deadline = Date().addingTimeInterval(8.0)
+            while isStreamingQA && Date() < deadline {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+
+        // Wait for settle delay so NavigationSplitView, Canvas, and TextKit 2 finish rendering
+        let delayMs = max(100, Int((screenshotDelaySeconds * 1000.0).rounded()))
+        try? await Task.sleep(for: .milliseconds(delayMs))
+
+        do {
+            try WindowSnapshotter.captureMainWindow(to: outputURL)
+        } catch {
+            let msg = "WindowSnapshotter error: \(error.localizedDescription)\n"
+            FileHandle.standardError.write(Data(msg.utf8))
+        }
+
+        await shutdownEngine()
+        NSApp.terminate(nil)
     }
 
     func shutdownEngine() async {

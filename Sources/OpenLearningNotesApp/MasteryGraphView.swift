@@ -9,10 +9,13 @@ struct MasteryGraphView: View {
     @State private var offset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
     @State private var isDragging: Bool = false
-    @State private var viewportSize: CGSize = CGSize(width: 900, height: 640)
+    @State private var hasFittedInitialViewport: Bool = false
+    @State private var viewportSize: CGSize = CGSize(width: 960, height: 680)
 
-    private let nodeWidth: CGFloat = 186
-    private let nodeHeight: CGFloat = 72
+    private let nodeWidth: CGFloat = 224
+    private let nodeHeight: CGFloat = 78
+    private let worldSpreadX: CGFloat = 1.42
+    private let worldSpreadY: CGFloat = 1.18
 
     private var selectedConcept: Concept? {
         guard let id = appState.selectedGraphNodeID else { return nil }
@@ -215,10 +218,13 @@ struct MasteryGraphView: View {
             }
             .onAppear {
                 viewportSize = geo.size
-                fitToView()
+                fitToView(for: geo.size)
             }
             .onChange(of: geo.size) { _, newSize in
                 viewportSize = newSize
+                if !hasFittedInitialViewport || !isDragging {
+                    fitToView(for: newSize)
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: 2)
@@ -266,7 +272,10 @@ struct MasteryGraphView: View {
             let s = scale
 
             func toScreen(_ pt: GraphPoint) -> CGPoint {
-                CGPoint(x: CGFloat(pt.x) * s + tx, y: CGFloat(pt.y) * s + ty)
+                CGPoint(
+                    x: CGFloat(pt.x) * worldSpreadX * s + tx,
+                    y: CGFloat(pt.y) * worldSpreadY * s + ty
+                )
             }
 
             let nodeByRef = Dictionary(uniqueKeysWithValues: layout.nodes.map { ($0.ref, $0) })
@@ -313,13 +322,31 @@ struct MasteryGraphView: View {
                 let prevCtrl = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[2]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p3.y)
                 drawArrowhead(in: &context, tip: p3, from: prevCtrl, color: edgeColor, scale: s)
 
-                // Edge type label when zoomed sufficiently
+                // Edge type label when zoomed sufficiently (positioned along curve with backdrop to prevent overlap)
                 if s >= 0.72 && !dimmed {
-                    let mid = CGPoint(x: (p0.x + p3.x) / 2.0, y: (p0.y + p3.y) / 2.0 - 9 * s)
-                    let label = Text(OLNTheme.label(for: edge.edgeType))
-                        .font(.system(size: max(8.5, 9.5 * s), weight: .semibold))
-                        .foregroundStyle(edgeColor)
-                    context.draw(label, at: mid, anchor: .center)
+                    let isNearVertical = abs(p0.x - p3.x) < 24 * s
+                    let t: CGFloat = isNearVertical ? 0.50 : ((edge.edgeType == .contrastsWith || edge.edgeType == .contradicts) ? 0.68 : 0.44)
+                    let c1 = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[1]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p0.y)
+                    let c2 = edge.controlPoints.count == 4 ? toScreen(edge.controlPoints[2]) : CGPoint(x: (p0.x + p3.x) / 2.0, y: p3.y)
+                    let pt = cubicBezierPoint(p0: p0, c1: c1, c2: c2, p3: p3, t: t)
+                    let labelPos = CGPoint(x: pt.x, y: isNearVertical ? pt.y : pt.y - 10 * s)
+                    let resolvedLabel = context.resolve(
+                        Text(OLNTheme.label(for: edge.edgeType))
+                            .font(.system(size: max(8.5, 9.5 * s), weight: .semibold))
+                            .foregroundStyle(edgeColor)
+                    )
+                    let textSize = resolvedLabel.measure(in: CGSize(width: 140, height: 24))
+                    let pillRect = CGRect(
+                        x: labelPos.x - textSize.width / 2.0 - 4,
+                        y: labelPos.y - textSize.height / 2.0 - 1.5,
+                        width: textSize.width + 8,
+                        height: textSize.height + 3
+                    )
+                    context.fill(
+                        Path(roundedRect: pillRect, cornerRadius: 4),
+                        with: .color(OLNTheme.editorBackground.opacity(0.90))
+                    )
+                    context.draw(resolvedLabel, at: labelPos, anchor: .center)
                 }
             }
 
@@ -387,13 +414,21 @@ struct MasteryGraphView: View {
                     style: StrokeStyle(lineWidth: isSelected || isGoal ? max(2.0, 2.5 * s) : max(1.0, 1.4 * s))
                 )
 
-                // Node Text & Active/Due Item Count Badges (zoom-gated cleanly)
-                if s >= 0.45 {
-                    let titleText = Text(node.title)
-                        .font(.system(size: max(9, 12 * s), weight: .bold))
-                        .foregroundStyle(Color.primary.opacity(opacity))
-                    let titlePos = CGPoint(x: rect.minX + 14 * s, y: rect.minY + 18 * s)
-                    context.draw(titleText, at: titlePos, anchor: .leading)
+                // Node Text & Active/Due Item Count Badges (zoom-gated and clipped strictly inside card!)
+                if s >= 0.42 {
+                    let rightInset: CGFloat = node.dueItemCount > 0 ? 32 * s : 12 * s
+                    let titleRect = CGRect(
+                        x: rect.minX + 15 * s,
+                        y: rect.minY + 10 * s,
+                        width: max(20, rect.width - 15 * s - rightInset),
+                        height: 36 * s
+                    )
+                    let resolvedTitle = context.resolve(
+                        Text(node.title)
+                            .font(.system(size: max(9, 12 * s), weight: .bold))
+                            .foregroundStyle(Color.primary.opacity(opacity))
+                    )
+                    context.draw(resolvedTitle, in: titleRect)
 
                     let subtitle: String
                     if node.ref.kind == .concept {
@@ -406,17 +441,24 @@ struct MasteryGraphView: View {
                         subtitle = "Pinned Source"
                     }
 
-                    let subText = Text(subtitle)
-                        .font(.system(size: max(8, 10 * s), weight: .semibold, design: .monospaced))
-                        .foregroundStyle(accent.opacity(opacity))
-                    let subPos = CGPoint(x: rect.minX + 14 * s, y: rect.maxY - 17 * s)
-                    context.draw(subText, at: subPos, anchor: .leading)
+                    let subRect = CGRect(
+                        x: rect.minX + 15 * s,
+                        y: rect.maxY - 24 * s,
+                        width: max(20, rect.width - 26 * s),
+                        height: 16 * s
+                    )
+                    let resolvedSub = context.resolve(
+                        Text(subtitle)
+                            .font(.system(size: max(8, 10 * s), weight: .semibold, design: .monospaced))
+                            .foregroundStyle(accent.opacity(opacity))
+                    )
+                    context.draw(resolvedSub, in: subRect)
                 }
 
                 // Due badge pill at top-right if due > 0
-                if node.dueItemCount > 0 && s >= 0.55 {
+                if node.dueItemCount > 0 && s >= 0.50 {
                     let badgeRadius = 10 * s
-                    let badgeCenter = CGPoint(x: rect.maxX - 14 * s, y: rect.minY + 14 * s)
+                    let badgeCenter = CGPoint(x: rect.maxX - 15 * s, y: rect.minY + 16 * s)
                     let badgeCircle = Path(ellipseIn: CGRect(
                         x: badgeCenter.x - badgeRadius,
                         y: badgeCenter.y - badgeRadius,
@@ -476,6 +518,17 @@ struct MasteryGraphView: View {
         )
     }
 
+    private func cubicBezierPoint(p0: CGPoint, c1: CGPoint, c2: CGPoint, p3: CGPoint, t: CGFloat) -> CGPoint {
+        let u = 1.0 - t
+        let tt = t * t
+        let uu = u * u
+        let uuu = uu * u
+        let ttt = tt * t
+        let x = uuu * p0.x + 3 * uu * t * c1.x + 3 * u * tt * c2.x + ttt * p3.x
+        let y = uuu * p0.y + 3 * uu * t * c1.y + 3 * u * tt * c2.y + ttt * p3.y
+        return CGPoint(x: x, y: y)
+    }
+
     private func drawArrowhead(
         in context: inout GraphicsContext,
         tip: CGPoint,
@@ -531,8 +584,8 @@ struct MasteryGraphView: View {
         let w = nodeWidth * scale
         let h = nodeHeight * scale
         for node in appState.graphLayout.nodes.reversed() {
-            let cx = CGFloat(node.position.x) * scale + offset.width
-            let cy = CGFloat(node.position.y) * scale + offset.height
+            let cx = CGFloat(node.position.x) * worldSpreadX * scale + offset.width
+            let cy = CGFloat(node.position.y) * worldSpreadY * scale + offset.height
             let rect = CGRect(x: cx - w / 2.0, y: cy - h / 2.0, width: w, height: h)
             if rect.contains(location) {
                 appState.selectedGraphNodeID = node.id
@@ -544,33 +597,37 @@ struct MasteryGraphView: View {
         appState.selectedGraphNodeKind = nil
     }
 
-    private func fitToView() {
+    private func fitToView(for explicitSize: CGSize? = nil) {
+        let size = explicitSize ?? viewportSize
         let layout = appState.graphLayout
-        guard !layout.nodes.isEmpty else {
+        guard !layout.nodes.isEmpty, size.width > 120, size.height > 120 else {
             scale = 1.0
             offset = .zero
             return
         }
 
-        let minX = (layout.nodes.map(\.position.x).min() ?? 0) - Double(nodeWidth) * 0.65
-        let maxX = (layout.nodes.map(\.position.x).max() ?? 0) + Double(nodeWidth) * 0.65
-        let minY = (layout.nodes.map(\.position.y).min() ?? 0) - Double(nodeHeight) * 0.85
-        let maxY = (layout.nodes.map(\.position.y).max() ?? 0) + Double(nodeHeight) * 0.85
+        let xs = layout.nodes.map { $0.position.x * Double(worldSpreadX) }
+        let ys = layout.nodes.map { $0.position.y * Double(worldSpreadY) }
+        let minX = (xs.min() ?? 0) - Double(nodeWidth) * 0.65
+        let maxX = (xs.max() ?? 0) + Double(nodeWidth) * 0.65
+        let minY = (ys.min() ?? 0) - Double(nodeHeight) * 0.85
+        let maxY = (ys.max() ?? 0) + Double(nodeHeight) * 0.85
 
-        let contentW = max(240, maxX - minX)
-        let contentH = max(180, maxY - minY)
-        let availW = max(360, Double(viewportSize.width) - 64)
-        let availH = max(280, Double(viewportSize.height) - 96)
+        let contentW = max(260, maxX - minX)
+        let contentH = max(200, maxY - minY)
+        let availW = max(260, Double(size.width) - 80)
+        let availH = max(200, Double(size.height) - 120)
 
-        let fitScale = min(1.15, max(0.45, min(availW / contentW, availH / contentH)))
+        let fitScale = min(1.08, max(0.55, min(availW / contentW, availH / contentH)))
         let midX = (minX + maxX) / 2.0
         let midY = (minY + maxY) / 2.0
 
         scale = CGFloat(fitScale)
         offset = CGSize(
-            width: Double(viewportSize.width) / 2.0 - midX * fitScale,
-            height: Double(viewportSize.height) / 2.0 - midY * fitScale
+            width: Double(size.width) / 2.0 - midX * fitScale,
+            height: Double(size.height) / 2.0 - midY * fitScale - 10.0
         )
+        hasFittedInitialViewport = true
     }
 
     // MARK: - Bottom-Left Mastery Heatmap Legend

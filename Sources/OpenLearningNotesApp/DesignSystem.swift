@@ -322,6 +322,7 @@ struct PillBadge: View {
             Capsule(style: .continuous)
                 .strokeBorder(tint.opacity(filled ? 0.0 : 0.28), lineWidth: 0.75)
         )
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
