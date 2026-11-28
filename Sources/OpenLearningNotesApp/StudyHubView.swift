@@ -5,11 +5,12 @@ import SwiftUI
 
 struct StudyHubView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
 
     // Reviewer state
     @State private var isAnswerRevealed: Bool = false
     @State private var selectedConfidence: Double? = nil
-    @State private var isAnchorExpanded: Bool = true
+    @State private var isAnchorExpanded: Bool = false
     @State private var cardShownAt: Date = Date()
 
     // Staging Queue state
@@ -19,325 +20,369 @@ struct StudyHubView: View {
     @State private var editAnswerDraft: String = ""
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(spacing: 0) {
-            hubTopBar
+            hubTopBar(theme: theme)
+
             Divider()
+                .overlay(theme.border)
 
             switch appState.selectedStudyTab {
             case .dailyReview:
-                dailyReviewerView
+                dailyReviewerView(theme: theme)
             case .stagingQueue:
-                cardStagingQueueView
+                cardStagingQueueView(theme: theme)
             case .masteryDashboard:
-                masteryDashboardView
+                masteryDashboardView(theme: theme)
             }
         }
+        .background(theme.canvas)
         .onChange(of: appState.dailyQueue.first?.id) { _, _ in
             isAnswerRevealed = false
             selectedConfidence = nil
+            isAnchorExpanded = false
             cardShownAt = Date()
         }
     }
 
-    // MARK: - Top Tab Switcher Bar
+    // MARK: - Clean Top Segmented Switcher (`Review` · `Staging` · `Progress`)
 
-    private var hubTopBar: some View {
+    private func hubTopBar(theme: ThemePalette) -> some View {
         HStack(spacing: 12) {
-            Picker("Study Hub", selection: $appState.selectedStudyTab) {
-                Text("Daily FSRS-6 Review (\(appState.dailyQueue.count))").tag(StudyHubTab.dailyReview)
-                Text("Card Staging Queue (\(appState.stagedCards.count))").tag(StudyHubTab.stagingQueue)
-                Text("Mastery Dashboard").tag(StudyHubTab.masteryDashboard)
+            HStack(spacing: 2) {
+                studySegment(.dailyReview, count: appState.dailyQueue.count > 0 ? appState.dailyQueue.count : nil, tint: (theme.emeraldInk, theme.emeraldBg), theme: theme)
+                studySegment(.stagingQueue, count: appState.stagedCards.count > 0 ? appState.stagedCards.count : nil, tint: (theme.amberInk, theme.amberBg), theme: theme)
+                studySegment(.masteryDashboard, count: nil, tint: nil, theme: theme)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 500)
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(theme.cardMuted)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(theme.border, lineWidth: 0.75)
+            )
 
             Spacer()
 
             if let summary = appState.masterySummary {
-                HStack(spacing: 8) {
-                    PillBadge(
-                        text: "Avg R \(OLNFormatters.percentage(summary.averageRetrievability))",
-                        systemImage: "brain",
-                        tint: OLNTheme.masteredEmerald
-                    )
-                    if let brier = summary.rollingBrierScore {
-                        PillBadge(
-                            text: String(format: "Brier %.2f", brier),
-                            systemImage: "target",
-                            tint: brier <= 0.18 ? OLNTheme.masteredEmerald : OLNTheme.consolidatingAmber
-                        )
-                    }
-                    PillBadge(
-                        text: "0 ms Local FSRS-6",
-                        tint: OLNTheme.pinnedTierBlue
-                    )
-                }
+                Text("Avg retention \(OLNFormatters.percentage(summary.averageRetrievability))")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(OLNTheme.cardBackground)
+        .background(theme.canvas)
     }
 
-    // MARK: - 1. FSRS-6 Daily Interleaved Reviewer
+    private func studySegment(
+        _ tab: StudyHubTab,
+        count: Int?,
+        tint: (Color, Color)?,
+        theme: ThemePalette
+    ) -> some View {
+        let isSelected = appState.selectedStudyTab == tab
+        return Button {
+            withAnimation(.easeOut(duration: 0.14)) {
+                appState.selectedStudyTab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(tab.rawValue)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
 
-    private var dailyReviewerView: some View {
+                if let count, let tint {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(tint.0)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(tint.1))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(isSelected ? theme.card : Color.clear)
+                    .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - 1. Focused Serene Flashcard Reviewer (`maxWidth: 620`)
+
+    private func dailyReviewerView(theme: ThemePalette) -> some View {
         ZStack {
             if let entry = appState.dailyQueue.first {
                 ScrollView {
-                    VStack(spacing: 16) {
-                        // Session Progress Header
-                        HStack(spacing: 12) {
-                            Label("\(appState.dailyQueue.count) due remaining", systemImage: "flame.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(OLNTheme.consolidatingAmber)
-                            Text("·")
-                                .foregroundStyle(.tertiary)
-                            Text("\(appState.completedReviewsToday) completed this session")
-                                .font(.system(size: 12.5))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if let nb = appState.activeNotebook {
-                                PillBadge(
-                                    text: "Target \(OLNFormatters.percentage(nb.defaultTargetRetention)) · Cap \(nb.dailyNewCardLimit)/d",
-                                    tint: OLNTheme.unexploredSlate
-                                )
+                    VStack(spacing: 18) {
+                        // Quiet Session Progress Line
+                        HStack {
+                            Text("\(appState.dailyQueue.count) remaining")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(theme.inkSecondary)
+                            if appState.completedReviewsToday > 0 {
+                                Text("·")
+                                    .foregroundStyle(theme.inkTertiary)
+                                Text("\(appState.completedReviewsToday) reviewed")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(theme.inkTertiary)
                             }
-                            PillBadge(text: "Interleaved", systemImage: "shuffle", tint: OLNTheme.pinnedTierBlue)
+                            Spacer()
+                            if entry.studyItem.enrollmentStatus == .leech || entry.studyItem.fsrs.lapses >= 4 {
+                                SoftBadge(text: "Frequent lapse", ink: theme.coralInk, background: theme.coralBg)
+                            }
                         }
 
-                        // Stale Warning Banner if Backing Anchor Changed Upstream
+                        // Subtle Stale Notice (only if backing source changed)
                         if entry.studyItem.stalenessStatus.requiresReview {
                             HStack(spacing: 10) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(OLNTheme.staleIndigo)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Upstream Documentation Changed for This Card")
-                                        .font(.system(size: 12.5, weight: .bold))
-                                    Text("This card's supporting passage drifted below 85% W3C similarity. Review the side-by-side diff before trusting this answer.")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(theme.indigoInk)
+                                Text("The source passage for this card changed upstream.")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(theme.inkPrimary)
                                 Spacer()
-                                Button("Inspect Upstream Diff") {
-                                    appState.selectedSection = .diffs
+                                Button("Review Update") {
+                                    appState.openSourcesTab(.updates)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(OLNTheme.staleIndigo)
+                                .buttonStyle(.bordered)
                                 .controlSize(.small)
                             }
-                            .padding(12)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
                             .background(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .fill(OLNTheme.staleIndigo.opacity(0.10))
+                                    .fill(theme.indigoBg)
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(OLNTheme.staleIndigo.opacity(0.4), lineWidth: 1)
+                                    .strokeBorder(theme.indigoInk.opacity(0.24), lineWidth: 0.75)
                             )
                         }
 
-                        // Flashcard Main Surface
-                        SurfaceCard(padding: 22) {
-                            VStack(alignment: .leading, spacing: 16) {
-                                // Card Metadata Strip
-                                HStack(spacing: 6) {
-                                    ForEach(entry.conceptNames, id: \.self) { name in
-                                        PillBadge(text: name, systemImage: "tag.fill", tint: OLNTheme.pinnedTierBlue)
+                        // Centered Serene Flashcard
+                        SurfaceCard(padding: 30, cornerRadius: 16) {
+                            VStack(alignment: .leading, spacing: 22) {
+                                // Subtle Concept Label
+                                HStack(spacing: 8) {
+                                    if let primaryConcept = entry.conceptNames.first {
+                                        Text(primaryConcept)
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(theme.accent)
                                     }
-                                    PillBadge(text: OLNTheme.label(for: entry.studyItem.itemType), tint: OLNTheme.unexploredSlate)
-                                    PillBadge(text: entry.studyItem.bloomLevel.rawValue.capitalized, tint: OLNTheme.userNotePurple)
-
-                                    if entry.studyItem.enrollmentStatus == .leech || entry.studyItem.fsrs.lapses >= 3 {
-                                        PillBadge(
-                                            text: entry.studyItem.fsrs.lapses >= 4 ? "Leech (≥4 lapses)" : "Leech Risk (\(entry.studyItem.fsrs.lapses) lapses)",
-                                            systemImage: "exclamationmark.circle.fill",
-                                            tint: OLNTheme.fragileCoral,
-                                            filled: true
-                                        )
+                                    if entry.conceptNames.first != nil {
+                                        Text("·")
+                                            .foregroundStyle(theme.inkTertiary)
                                     }
-
+                                    Text(OLNTheme.label(for: entry.studyItem.itemType))
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(theme.inkTertiary)
                                     Spacer()
-
-                                    Text("S = \(String(format: "%.1fd", entry.studyItem.fsrs.stability)) · R = \(OLNFormatters.percentage(entry.retrievabilityNow))")
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
                                 }
 
-                                // Prompt
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text("PROMPT")
-                                        .font(.system(size: 10, weight: .bold))
-                                        .foregroundStyle(.tertiary)
-                                    Text(renderPromptMarkdown(entry.studyItem, revealed: isAnswerRevealed))
-                                        .font(.system(size: 18, weight: .semibold))
-                                        .lineSpacing(5)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .padding(.vertical, 6)
+                                // Bold Readable Prompt
+                                Text(renderPromptMarkdown(entry.studyItem, revealed: isAnswerRevealed))
+                                    .font(.system(size: 19, weight: .semibold))
+                                    .foregroundStyle(theme.inkPrimary)
+                                    .lineSpacing(6)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.vertical, 6)
 
-                                // Optional Pre-Reveal Metacognitive Confidence Pills
                                 if !isAnswerRevealed {
                                     Divider()
-                                    HStack(spacing: 10) {
-                                        Text("Pre-Reveal Confidence (optional · Brier calibration):")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        confidencePill(label: "Guess 25%", value: 0.25, tint: OLNTheme.fragileCoral)
-                                        confidencePill(label: "Unsure 60%", value: 0.60, tint: OLNTheme.consolidatingAmber)
-                                        confidencePill(label: "Certain 95%", value: 0.95, tint: OLNTheme.masteredEmerald)
+                                        .overlay(theme.border)
+
+                                    // Clean Optional Confidence Row
+                                    HStack(spacing: 8) {
+                                        Text("Confidence")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.inkTertiary)
+                                        confidenceChip(label: "Low", value: 0.25, ink: theme.coralInk, bg: theme.coralBg, theme: theme)
+                                        confidenceChip(label: "Medium", value: 0.60, ink: theme.amberInk, bg: theme.amberBg, theme: theme)
+                                        confidenceChip(label: "High", value: 0.95, ink: theme.emeraldInk, bg: theme.emeraldBg, theme: theme)
                                         Spacer()
                                     }
 
+                                    // Show Answer CTA
                                     HStack {
                                         Spacer()
                                         Button {
-                                            withAnimation(.easeInOut(duration: 0.15)) {
+                                            withAnimation(.easeInOut(duration: 0.16)) {
                                                 isAnswerRevealed = true
                                             }
                                         } label: {
                                             HStack(spacing: 8) {
-                                                Text("Reveal Answer")
-                                                    .font(.system(size: 14, weight: .semibold))
-                                                KeycapBadge("Space")
+                                                Text("Show Answer")
+                                                    .font(.system(size: 13.5, weight: .semibold))
+                                                Text("Space")
+                                                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                            .fill(Color.white.opacity(0.20))
+                                                    )
                                             }
-                                            .padding(.horizontal, 18)
-                                            .padding(.vertical, 6)
+                                            .foregroundStyle(Color.white)
+                                            .padding(.horizontal, 22)
+                                            .padding(.vertical, 10)
+                                            .background(
+                                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                    .fill(theme.accentFill)
+                                            )
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(.plain)
                                         .keyboardShortcut(.space, modifiers: [])
                                         Spacer()
                                     }
-                                    .padding(.top, 6)
+                                    .padding(.top, 4)
                                 } else {
-                                    // Revealed Answer
+                                    // Smooth Revealed Answer
                                     Divider()
-                                    VStack(alignment: .leading, spacing: 6) {
+                                        .overlay(theme.border)
+
+                                    VStack(alignment: .leading, spacing: 8) {
                                         Text("ANSWER")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(OLNTheme.masteredEmerald)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(theme.emeraldInk)
+                                            .tracking(0.6)
+
                                         Text(renderMarkdown(entry.studyItem.answerMarkdown))
                                             .font(.system(size: 15.5))
-                                            .lineSpacing(4.5)
+                                            .foregroundStyle(theme.inkPrimary)
+                                            .lineSpacing(5.5)
                                             .textSelection(.enabled)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                     }
-                                    .padding(14)
+                                    .padding(16)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .fill(OLNTheme.masteredEmerald.opacity(0.08))
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .fill(theme.emeraldBg.opacity(theme.isDark ? 0.55 : 0.7))
                                     )
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .strokeBorder(OLNTheme.masteredEmerald.opacity(0.28), lineWidth: 0.8)
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .strokeBorder(theme.emeraldInk.opacity(0.22), lineWidth: 0.75)
                                     )
 
-                                    // Collapsible Verified SourceAnchor Quote + 1-Click Jump
+                                    // Collapsible Source Quote
                                     if let anchor = entry.anchors.first {
                                         DisclosureGroup(isExpanded: $isAnchorExpanded) {
                                             VStack(alignment: .leading, spacing: 8) {
                                                 Text("“\(anchor.quoteExact)”")
                                                     .font(.system(size: 12.5))
-                                                    .foregroundStyle(.secondary)
+                                                    .foregroundStyle(theme.inkSecondary)
+                                                    .lineSpacing(4)
                                                     .textSelection(.enabled)
                                                 HStack {
                                                     Text(anchor.headingPath)
-                                                        .font(.system(size: 11, design: .monospaced))
-                                                        .foregroundStyle(.tertiary)
+                                                        .font(.system(size: 11))
+                                                        .foregroundStyle(theme.inkTertiary)
+                                                        .lineLimit(1)
                                                     Spacer()
-                                                    Button {
+                                                    Button("Open Source") {
                                                         Task { await appState.inspectAnchor(anchorID: anchor.id, openInSheet: true) }
-                                                    } label: {
-                                                        Label("Jump to Source (<100 ms)", systemImage: "arrow.up.right.square")
                                                     }
-                                                    .buttonStyle(.bordered)
-                                                    .controlSize(.small)
+                                                    .buttonStyle(.plain)
+                                                    .font(.system(size: 11.5, weight: .medium))
+                                                    .foregroundStyle(theme.accent)
                                                 }
                                             }
-                                            .padding(.top, 6)
+                                            .padding(.top, 8)
                                         } label: {
-                                            HStack(spacing: 6) {
-                                                Image(systemName: anchor.anchorStatus.requiresReview ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
-                                                    .foregroundStyle(anchor.anchorStatus.requiresReview ? OLNTheme.staleIndigo : OLNTheme.masteredEmerald)
-                                                Text("Verified W3C Source Anchor")
-                                                    .font(.system(size: 12, weight: .semibold))
-                                                PillBadge(
-                                                    text: anchor.anchorStatus.requiresReview ? "Stale" : "Intact",
-                                                    tint: anchor.anchorStatus.requiresReview ? OLNTheme.staleIndigo : OLNTheme.masteredEmerald
-                                                )
-                                            }
+                                            Text("Source passage")
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(theme.inkSecondary)
                                         }
-                                        .padding(10)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
                                         .background(
-                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                .fill(OLNTheme.editorBackground)
+                                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                .fill(theme.cardMuted.opacity(0.65))
                                         )
                                     }
 
-                                    // 4 FSRS-6 Rating Buttons with Live Interval Previews (Keyboard 1 / 2 / 3 / 4)
-                                    Divider()
+                                    // 4 Refined Rating Buttons with Intervals
                                     HStack(spacing: 10) {
-                                        ratingButton(for: entry, rating: .again, shortcut: "1", title: "Again", tint: OLNTheme.fragileCoral)
-                                        ratingButton(for: entry, rating: .hard, shortcut: "2", title: "Hard", tint: OLNTheme.consolidatingAmber)
-                                        ratingButton(for: entry, rating: .good, shortcut: "3", title: "Good", tint: OLNTheme.masteredEmerald)
-                                        ratingButton(for: entry, rating: .easy, shortcut: "4", title: "Easy", tint: OLNTheme.pinnedTierBlue)
+                                        ratingButton(for: entry, rating: .again, shortcut: "1", title: "Again", ink: theme.coralInk, bg: theme.coralBg, theme: theme)
+                                        ratingButton(for: entry, rating: .hard, shortcut: "2", title: "Hard", ink: theme.amberInk, bg: theme.amberBg, theme: theme)
+                                        ratingButton(for: entry, rating: .good, shortcut: "3", title: "Good", ink: theme.emeraldInk, bg: theme.emeraldBg, theme: theme)
+                                        ratingButton(for: entry, rating: .easy, shortcut: "4", title: "Easy", ink: theme.blueInk, bg: theme.blueBg, theme: theme)
                                     }
+                                    .padding(.top, 4)
                                 }
                             }
                         }
                     }
-                    .padding(24)
-                    .frame(maxWidth: 820)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 36)
+                    .padding(.bottom, 44)
+                    .frame(maxWidth: 620)
                     .frame(maxWidth: .infinity)
                 }
             } else {
-                // Daily Queue Complete
+                // Queue Complete
                 VStack(spacing: 14) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .font(.system(size: 44))
-                        .foregroundStyle(OLNTheme.masteredEmerald)
-                    Text("Daily FSRS-6 Queue Complete")
-                        .font(.title2.bold())
-                    Text("You've completed \(appState.completedReviewsToday) review(s) today with zero overdue debt.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 40))
+                        .foregroundStyle(theme.emeraldInk)
+                    Text("All caught up")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    Text("You completed \(appState.completedReviewsToday) review\(appState.completedReviewsToday == 1 ? "" : "s") this session.")
+                        .font(.system(size: 13.5))
+                        .foregroundStyle(theme.inkSecondary)
                     HStack(spacing: 10) {
                         if !appState.stagedCards.isEmpty {
-                            Button("Review Card Staging Queue (\(appState.stagedCards.count))") {
+                            Button("Review Staging (\(appState.stagedCards.count))") {
                                 appState.selectedStudyTab = .stagingQueue
                             }
                             .buttonStyle(.borderedProminent)
                         }
-                        Button("Open Mastery Dashboard") {
+                        Button("View Progress") {
                             appState.selectedStudyTab = .masteryDashboard
                         }
                         .buttonStyle(.bordered)
                     }
+                    .padding(.top, 4)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
 
-    private func confidencePill(label: String, value: Double, tint: Color) -> some View {
+    private func confidenceChip(
+        label: String,
+        value: Double,
+        ink: Color,
+        bg: Color,
+        theme: ThemePalette
+    ) -> some View {
         let selected = selectedConfidence == value
         return Button {
             selectedConfidence = selected ? nil : value
         } label: {
             Text(label)
-                .font(.system(size: 11.5, weight: .semibold))
+                .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? ink : theme.inkSecondary)
                 .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .foregroundStyle(selected ? Color.white : tint)
+                .padding(.vertical, 4.5)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(selected ? tint : tint.opacity(0.12))
+                        .fill(selected ? bg : theme.cardMuted)
                 )
                 .overlay(
                     Capsule(style: .continuous)
-                        .strokeBorder(tint.opacity(0.35), lineWidth: 0.8)
+                        .strokeBorder(selected ? ink.opacity(0.4) : theme.border, lineWidth: 0.75)
                 )
         }
         .buttonStyle(.plain)
@@ -348,7 +393,9 @@ struct StudyHubView: View {
         rating: ReviewRating,
         shortcut: KeyEquivalent,
         title: String,
-        tint: Color
+        ink: Color,
+        bg: Color,
+        theme: ThemePalette
     ) -> some View {
         let preview = entry.intervalPreviews.first(where: { $0.rating == rating })
         let intervalLabel = preview.map { OLNFormatters.intervalDays($0.scheduledDays) } ?? "—"
@@ -367,81 +414,83 @@ struct StudyHubView: View {
         } label: {
             VStack(spacing: 4) {
                 HStack(spacing: 5) {
-                    KeycapBadge("\(rating.rawValue)")
                     Text(title)
-                        .font(.system(size: 13.5, weight: .bold))
-                        .foregroundStyle(tint)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ink)
+                    KeycapBadge("\(rating.rawValue)")
                 }
                 Text(intervalLabel)
-                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.inkSecondary)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .background(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(tint.opacity(0.11))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(bg)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(tint.opacity(0.38), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(ink.opacity(0.24), lineWidth: 0.85)
             )
         }
         .buttonStyle(.plain)
         .keyboardShortcut(shortcut, modifiers: [])
     }
 
-    // MARK: - 2. Human-Gated Card Staging Queue
+    // MARK: - 2. Card Staging Queue
 
-    private var cardStagingQueueView: some View {
+    private func cardStagingQueueView(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.rectangle.stack.fill")
-                    .foregroundStyle(OLNTheme.consolidatingAmber)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Human-Gated Card Staging Queue (\(appState.stagedCards.count) pending)")
-                        .font(.system(size: 13.5, weight: .bold))
-                    Text("AI-drafted cards never enter active FSRS-6 until ratified. Matuschak 5-criteria quality lint scores highlight vague or oversized prompts.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-                if let source = appState.sources.first {
-                    Button {
-                        Task { await appState.draftFlashcards(sourceID: source.id, targetCardCount: 4) }
-                    } label: {
-                        Label("Draft Cards from Source", systemImage: "wand.and.stars")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(appState.isDraftingCards)
-                }
-            }
-            .padding(14)
-            .background(OLNTheme.windowBackground)
-
-            Divider()
-
             if appState.stagedCards.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.tertiary)
-                    Text("Staging Queue Empty")
-                        .font(.headline)
-                    Text("Draft flashcards from Sources & Reader or Grounded Q&A to inspect and activate them here.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "rectangle.stack")
+                        .font(.system(size: 30))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("No cards awaiting review")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    Text("Draft flashcards from Sources or Ask to review and approve them here.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.inkSecondary)
+                    if let source = appState.sources.first {
+                        Button("Draft Cards from Source") {
+                            Task { await appState.draftFlashcards(sourceID: source.id, targetCardCount: 4) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(appState.isDraftingCards)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(appState.stagedCards) { card in
-                            stagedCardRow(card)
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack {
+                            Text("Review drafted cards before adding them to your schedule.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(theme.inkSecondary)
+                            Spacer()
+                            if let source = appState.sources.first {
+                                Button("Draft More") {
+                                    Task { await appState.draftFlashcards(sourceID: source.id, targetCardCount: 4) }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(appState.isDraftingCards)
+                            }
+                        }
+
+                        LazyVStack(spacing: 12) {
+                            ForEach(appState.stagedCards) { card in
+                                stagedCardRow(card, theme: theme)
+                            }
                         }
                     }
-                    .padding(16)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .frame(maxWidth: 740)
+                    .frame(maxWidth: .infinity)
                 }
             }
         }
@@ -473,101 +522,102 @@ struct StudyHubView: View {
         }
     }
 
-    private func stagedCardRow(_ card: StudyItem) -> some View {
+    private func stagedCardRow(_ card: StudyItem, theme: ThemePalette) -> some View {
         let isEditing = editingStagedID == card.id
         let isSelected = selectedStagedID == card.id
-        let lintColor: Color = card.qualityLintScore >= 0.85
-            ? OLNTheme.masteredEmerald
-            : (card.qualityLintScore >= 0.60 ? OLNTheme.consolidatingAmber : OLNTheme.fragileCoral)
         let conceptNames = card.conceptIDs.compactMap { cid in
             appState.concepts.first(where: { $0.id == cid })?.canonicalName
         }
 
-        return SurfaceCard(padding: 15) {
-            VStack(alignment: .leading, spacing: 10) {
+        return SurfaceCard(padding: 18, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    PillBadge(
-                        text: "Matuschak Lint \(OLNFormatters.percentage(card.qualityLintScore))",
-                        systemImage: card.qualityLintIssues.isEmpty ? "checkmark.seal.fill" : "exclamationmark.triangle.fill",
-                        tint: lintColor,
-                        filled: !card.qualityLintIssues.isEmpty
-                    )
-                    PillBadge(text: OLNTheme.label(for: card.itemType), tint: OLNTheme.unexploredSlate)
-                    PillBadge(text: card.bloomLevel.rawValue.capitalized, tint: OLNTheme.userNotePurple)
-                    ForEach(conceptNames, id: \.self) { name in
-                        PillBadge(text: name, tint: OLNTheme.pinnedTierBlue)
+                    if let firstConcept = conceptNames.first {
+                        Text(firstConcept)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.accent)
                     }
+                    Text(OLNTheme.label(for: card.itemType))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.inkTertiary)
                     Spacer()
+                    if card.qualityLintIssues.isEmpty {
+                        SoftBadge(text: "Clear prompt", ink: theme.emeraldInk, background: theme.emeraldBg)
+                    } else {
+                        SoftBadge(text: "Needs refinement", systemImage: "exclamationmark.circle", ink: theme.coralInk, background: theme.coralBg)
+                    }
                 }
 
-                // Quality Lint Warning Badges
                 if !card.qualityLintIssues.isEmpty {
-                    VStack(alignment: .leading, spacing: 5) {
+                    VStack(alignment: .leading, spacing: 4) {
                         ForEach(card.qualityLintIssues, id: \.code) { issue in
-                            HStack(alignment: .top, spacing: 6) {
-                                Image(systemName: "exclamationmark.bubble.fill")
-                                    .foregroundStyle(OLNTheme.fragileCoral)
-                                    .font(.system(size: 11))
-                                Text("[\(issue.code)] \(issue.message)")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(OLNTheme.fragileCoral)
-                            }
+                            Text("• \(issue.message)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.coralInk)
                         }
                     }
-                    .padding(9)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(OLNTheme.fragileCoral.opacity(0.09))
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.coralBg)
                     )
                 }
 
                 if isEditing {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("EDIT PROMPT")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.secondary)
+                        Text("Prompt")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
                         TextEditor(text: $editPromptDraft)
                             .font(.system(size: 13))
-                            .frame(height: 68)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(OLNTheme.subtleBorder))
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
+                            .frame(height: 66)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.editorSurface))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.border))
 
-                        Text("EDIT ANSWER")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.secondary)
+                        Text("Answer")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
                         TextEditor(text: $editAnswerDraft)
                             .font(.system(size: 13))
+                            .scrollContentBackground(.hidden)
+                            .padding(8)
                             .frame(height: 76)
-                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(OLNTheme.subtleBorder))
+                            .background(RoundedRectangle(cornerRadius: 8).fill(theme.editorSurface))
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.border))
                     }
                 } else {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         Text(renderMarkdown(card.promptMarkdown))
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
                         Text(renderMarkdown(card.answerMarkdown))
                             .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .padding(10)
+                            .foregroundStyle(theme.inkSecondary)
+                            .lineSpacing(3.5)
+                            .padding(11)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(OLNTheme.editorBackground)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(theme.cardMuted.opacity(0.65))
                             )
                     }
                 }
 
                 Divider()
+                    .overlay(theme.border)
 
                 HStack(spacing: 8) {
                     if isEditing {
-                        Button("Save, Re-Lint & Activate") {
+                        Button("Save & Approve") {
                             let p = editPromptDraft
                             let a = editAnswerDraft
                             editingStagedID = nil
                             Task { await appState.editAndApproveStagedCard(card.id, prompt: p, answer: a) }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(OLNTheme.masteredEmerald)
                         .controlSize(.small)
 
                         Button("Cancel") {
@@ -580,12 +630,11 @@ struct StudyHubView: View {
                             Task { await appState.approveStagedCard(card.id) }
                         } label: {
                             HStack(spacing: 5) {
+                                Text("Approve")
                                 KeycapBadge("A")
-                                Text("Activate")
                             }
                         }
                         .buttonStyle(.borderedProminent)
-                        .tint(OLNTheme.masteredEmerald)
                         .controlSize(.small)
 
                         Button {
@@ -594,18 +643,16 @@ struct StudyHubView: View {
                             editAnswerDraft = card.answerMarkdown
                         } label: {
                             HStack(spacing: 5) {
+                                Text("Edit")
                                 KeycapBadge("E")
-                                Text("Edit & Activate")
                             }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
 
                         if let anchorID = card.anchorIDs.first {
-                            Button {
+                            Button("Source") {
                                 Task { await appState.inspectAnchor(anchorID: anchorID, openInSheet: true) }
-                            } label: {
-                                Label("Inspect Anchor", systemImage: "bookmark")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -616,59 +663,53 @@ struct StudyHubView: View {
                         Button {
                             Task { await appState.rejectStagedCard(card.id) }
                         } label: {
-                            HStack(spacing: 5) {
-                                KeycapBadge("X")
-                                Text("Reject")
-                            }
+                            Text("Dismiss")
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.coralInk)
                         }
-                        .buttonStyle(.bordered)
-                        .tint(OLNTheme.fragileCoral)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
                     }
                 }
             }
         }
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? theme.accent.opacity(0.45) : Color.clear, lineWidth: 1.2)
         )
         .onTapGesture {
             selectedStagedID = card.id
         }
     }
 
-    // MARK: - 3. Notebook Mastery Dashboard
+    // MARK: - 3. Progress Dashboard
 
-    private var masteryDashboardView: some View {
+    private func masteryDashboardView(theme: ThemePalette) -> some View {
         ScrollView {
             if let summary = appState.masterySummary {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Mastery Distribution Strip
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 5), spacing: 12) {
-                        masteryKPI(title: "Mastered", count: summary.masteredCount, tint: OLNTheme.masteredEmerald, icon: "checkmark.seal.fill")
-                        masteryKPI(title: "Consolidating", count: summary.consolidatingCount, tint: OLNTheme.consolidatingAmber, icon: "chart.line.uptrend.xyaxis")
-                        masteryKPI(title: "Fragile", count: summary.fragileCount, tint: OLNTheme.fragileCoral, icon: "exclamationmark.triangle.fill")
-                        masteryKPI(title: "Unexplored", count: summary.unexploredCount, tint: OLNTheme.unexploredSlate, icon: "circle.dashed")
-                        masteryKPI(title: "Stale Ring", count: summary.staleConceptCount, tint: OLNTheme.staleIndigo, icon: "arrow.triangle.2.circlepath")
+                        masteryKPI(title: "Mastered", count: summary.masteredCount, dot: OLNTheme.masteredEmerald, ink: theme.emeraldInk, theme: theme)
+                        masteryKPI(title: "Consolidating", count: summary.consolidatingCount, dot: OLNTheme.consolidatingAmber, ink: theme.amberInk, theme: theme)
+                        masteryKPI(title: "Fragile", count: summary.fragileCount, dot: OLNTheme.fragileCoral, ink: theme.coralInk, theme: theme)
+                        masteryKPI(title: "Unexplored", count: summary.unexploredCount, dot: OLNTheme.unexploredSlate, ink: theme.slateInk, theme: theme)
+                        masteryKPI(title: "Needs Update", count: summary.staleConceptCount, dot: OLNTheme.staleIndigo, ink: theme.indigoInk, theme: theme)
                     }
 
-                    HStack(alignment: .top, spacing: 16) {
-                        // 7-Day Predicted Review Workload Bar Chart
-                        SurfaceCard(padding: 16) {
+                    HStack(alignment: .top, spacing: 14) {
+                        // 7-Day Review Forecast
+                        SurfaceCard(padding: 18, cornerRadius: 12) {
                             VStack(alignment: .leading, spacing: 14) {
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text("7-Day Predicted Review Workload")
-                                            .font(.system(size: 14, weight: .bold))
-                                        Text("Local FSRS-6 forecast · 30d total: \(summary.forecast30DayReviews.reduce(0, +)) reviews")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                        Text("7-Day Review Forecast")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(theme.inkPrimary)
+                                        Text("\(summary.forecast30DayReviews.reduce(0, +)) reviews scheduled over 30 days")
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(theme.inkSecondary)
                                     }
                                     Spacer()
-                                    PillBadge(
-                                        text: "\(summary.dueTodayCount) due today",
-                                        tint: OLNTheme.masteredEmerald
-                                    )
+                                    SoftBadge(text: "\(summary.dueTodayCount) due today", ink: theme.emeraldInk, background: theme.emeraldBg)
                                 }
 
                                 let days = summary.forecast7DayReviews.isEmpty ? [0, 0, 0, 0, 0, 0, 0] : summary.forecast7DayReviews
@@ -678,67 +719,61 @@ struct StudyHubView: View {
                                     ForEach(Array(days.enumerated()), id: \.offset) { offset, count in
                                         VStack(spacing: 6) {
                                             Text("\(count)")
-                                                .font(.system(size: 11, weight: .bold, design: .monospaced))
-                                                .foregroundStyle(offset == 0 ? OLNTheme.pinnedTierBlue : .secondary)
+                                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                                .foregroundStyle(offset == 0 ? theme.accent : theme.inkTertiary)
 
                                             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                                .fill(
-                                                    offset == 0
-                                                    ? OLNTheme.pinnedTierBlue
-                                                    : OLNTheme.pinnedTierBlue.opacity(0.45)
-                                                )
-                                                .frame(height: max(8, CGFloat(count) / CGFloat(maxVal) * 115))
+                                                .fill(offset == 0 ? theme.accentFill : theme.accentFill.opacity(0.35))
+                                                .frame(height: max(6, CGFloat(count) / CGFloat(maxVal) * 108))
 
                                             Text(offset == 0 ? "Today" : "+\(offset)d")
-                                                .font(.system(size: 10.5, weight: .medium))
-                                                .foregroundStyle(.secondary)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(theme.inkSecondary)
                                         }
                                         .frame(maxWidth: .infinity)
                                     }
                                 }
-                                .frame(height: 155, alignment: .bottom)
+                                .frame(height: 148, alignment: .bottom)
                             }
                         }
 
-                        // Brier Calibration + Anti-Burnout Controls
-                        SurfaceCard(padding: 16) {
+                        // Study Goals & Calibration
+                        SurfaceCard(padding: 18, cornerRadius: 12) {
                             VStack(alignment: .leading, spacing: 14) {
-                                Text("Calibration & Anti-Burnout Controls")
-                                    .font(.system(size: 14, weight: .bold))
+                                Text("Study Goals")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(theme.inkPrimary)
 
-                                HStack(spacing: 12) {
+                                if let brier = summary.rollingBrierScore {
                                     VStack(alignment: .leading, spacing: 3) {
-                                        Text("ROLLING BRIER SCORE")
-                                            .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundStyle(.tertiary)
-                                        if let brier = summary.rollingBrierScore {
-                                            HStack(spacing: 6) {
-                                                Text(String(format: "%.3f", brier))
-                                                    .font(.system(size: 22, weight: .bold, design: .monospaced))
-                                                PillBadge(
-                                                    text: brier <= 0.15 ? "Well-Calibrated" : (brier <= 0.25 ? "Moderate" : "Overconfident"),
-                                                    tint: brier <= 0.15 ? OLNTheme.masteredEmerald : (brier <= 0.25 ? OLNTheme.consolidatingAmber : OLNTheme.fragileCoral)
-                                                )
-                                            }
-                                        } else {
-                                            Text("No confidence ratings yet")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                        Text("CONFIDENCE CALIBRATION")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .foregroundStyle(theme.inkTertiary)
+                                            .tracking(0.5)
+                                        HStack(spacing: 8) {
+                                            Text(String(format: "%.2f", brier))
+                                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                                .foregroundStyle(theme.inkPrimary)
+                                            SoftBadge(
+                                                text: brier <= 0.18 ? "Well calibrated" : "Needs calibration",
+                                                ink: brier <= 0.18 ? theme.emeraldInk : theme.amberInk,
+                                                background: brier <= 0.18 ? theme.emeraldBg : theme.amberBg
+                                            )
                                         }
                                     }
-                                    Spacer()
+                                    Divider().overlay(theme.border)
                                 }
 
-                                Divider()
-
                                 if let nb = appState.activeNotebook {
-                                    VStack(alignment: .leading, spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 8) {
                                         HStack {
-                                            Text("Target Retention")
-                                                .font(.system(size: 12, weight: .semibold))
+                                            Text("Target retention")
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(theme.inkSecondary)
                                             Spacer()
                                             Text(OLNFormatters.percentage(nb.defaultTargetRetention))
-                                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                                .foregroundStyle(theme.inkPrimary)
                                         }
                                         Slider(
                                             value: Binding(
@@ -753,7 +788,7 @@ struct StudyHubView: View {
                                         .controlSize(.small)
 
                                         Stepper(
-                                            "Daily New-Card Cap: \(nb.dailyNewCardLimit)/day",
+                                            "Daily new cards: \(nb.dailyNewCardLimit)",
                                             value: Binding(
                                                 get: { nb.dailyNewCardLimit },
                                                 set: { cap in
@@ -763,30 +798,26 @@ struct StudyHubView: View {
                                             in: 1...50
                                         )
                                         .font(.system(size: 12))
+                                        .foregroundStyle(theme.inkPrimary)
                                         .controlSize(.small)
                                     }
                                 }
                             }
                         }
-                        .frame(width: 340)
+                        .frame(width: 300)
                     }
 
-                    // Clickable "What to Study Next" Frontier
-                    SurfaceCard(padding: 16) {
+                    // Up Next Frontier
+                    SurfaceCard(padding: 18, cornerRadius: 12) {
                         VStack(alignment: .leading, spacing: 12) {
-                            HStack {
-                                Label("\"What to Study Next\" Frontier", systemImage: "scope")
-                                    .font(.system(size: 14.5, weight: .bold))
-                                Spacer()
-                                Text("Ranked: Stale Mastered -> Weak Prerequisites -> Due High-Value")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text("Up Next")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(theme.inkPrimary)
 
                             if summary.frontier.isEmpty {
-                                Text("All concepts are currently up to date.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
+                                Text("All concepts are currently in good shape.")
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(theme.inkSecondary)
                             } else {
                                 VStack(spacing: 8) {
                                     ForEach(summary.frontier) { item in
@@ -794,52 +825,42 @@ struct StudyHubView: View {
                                             Task { await appState.handleFrontierTap(item) }
                                         } label: {
                                             HStack(spacing: 12) {
-                                                Text("#\(item.priorityRank)")
-                                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                                    .foregroundStyle(.secondary)
-                                                    .frame(width: 24)
-
                                                 Circle()
                                                     .fill(OLNTheme.color(for: item.masteryState))
-                                                    .frame(width: 10, height: 10)
+                                                    .frame(width: 8.5, height: 8.5)
                                                     .overlay(
                                                         Circle()
                                                             .strokeBorder(
                                                                 item.hasStaleAnchors ? OLNTheme.staleIndigo : Color.clear,
-                                                                lineWidth: 2.5
+                                                                lineWidth: 2
                                                             )
-                                                            .frame(width: 15, height: 15)
+                                                            .frame(width: 14, height: 14)
                                                     )
 
                                                 VStack(alignment: .leading, spacing: 2) {
                                                     Text(item.conceptName)
                                                         .font(.system(size: 13, weight: .semibold))
-                                                        .foregroundStyle(.primary)
+                                                        .foregroundStyle(theme.inkPrimary)
                                                     Text(frontierReasonLabel(item.reason))
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
+                                                        .font(.system(size: 11.5))
+                                                        .foregroundStyle(theme.inkSecondary)
                                                 }
 
                                                 Spacer()
 
                                                 if item.dueCardCount > 0 {
-                                                    PillBadge(text: "\(item.dueCardCount) due", tint: OLNTheme.consolidatingAmber)
+                                                    SoftBadge(text: "\(item.dueCardCount) due", ink: theme.amberInk, background: theme.amberBg)
                                                 }
 
-                                                PillBadge(
-                                                    text: item.recommendedCTA,
-                                                    systemImage: "arrow.right",
-                                                    tint: item.hasStaleAnchors ? OLNTheme.staleIndigo : OLNTheme.pinnedTierBlue
-                                                )
+                                                Image(systemName: "chevron.right")
+                                                    .font(.system(size: 11, weight: .medium))
+                                                    .foregroundStyle(theme.inkTertiary)
                                             }
-                                            .padding(10)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 10)
                                             .background(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .fill(OLNTheme.editorBackground)
-                                            )
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                                    .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                                    .fill(theme.cardMuted.opacity(0.6))
                                             )
                                         }
                                         .buttonStyle(.plain)
@@ -849,42 +870,45 @@ struct StudyHubView: View {
                         }
                     }
                 }
-                .padding(20)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 20)
+                .frame(maxWidth: 920)
+                .frame(maxWidth: .infinity)
             }
         }
     }
 
-    private func masteryKPI(title: String, count: Int, tint: Color, icon: String) -> some View {
-        SurfaceCard(padding: 13) {
+    private func masteryKPI(title: String, count: Int, dot: Color, ink: Color, theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 14, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Image(systemName: icon)
-                        .foregroundStyle(tint)
-                        .font(.system(size: 13, weight: .semibold))
-                    Spacer()
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dot)
+                        .frame(width: 7, height: 7)
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                        .lineLimit(1)
                 }
                 Text("\(count)")
-                    .font(.system(size: 26, weight: .bold, design: .rounded))
-                    .foregroundStyle(tint)
-                Text(title)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 24, weight: .bold, design: .rounded))
+                    .foregroundStyle(count > 0 ? ink : theme.inkTertiary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
     private func frontierReasonLabel(_ reason: StudyFrontierReason) -> String {
         switch reason {
-        case .staleMasteredConcept: return "Upstream docs changed — verify mastery"
-        case .weakPrerequisite: return "Weak foundational prerequisite blocking downstream concepts"
-        case .dueHighValueReview: return "High-leverage due FSRS-6 review"
+        case .staleMasteredConcept: return "Source changed upstream — verify knowledge"
+        case .weakPrerequisite: return "Foundational concept blocking downstream topics"
+        case .dueHighValueReview: return "Scheduled review ready"
         }
     }
 
     private func renderPromptMarkdown(_ item: StudyItem, revealed: Bool) -> AttributedString {
         var text = item.promptMarkdown
         if item.itemType == .flashcardCloze {
-            // Render `{{c1::answer}}` as `[ ... ]` before reveal, and `**answer**` after reveal
             if let regex = try? NSRegularExpression(pattern: #"\{\{c\d+::([^}]+)\}\}"#) {
                 let ns = text as NSString
                 let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed()

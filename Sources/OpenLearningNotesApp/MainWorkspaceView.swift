@@ -4,16 +4,21 @@ import SwiftUI
 
 struct MainWorkspaceView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var hoveredProjectID: ULID?
+    @State private var hoveredNotebookID: ULID?
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         ZStack(alignment: .bottom) {
             if appState.isBooting {
-                bootingView
+                bootingView(theme: theme)
             } else if let bootError = appState.bootError {
-                bootErrorView(bootError)
+                bootErrorView(bootError, theme: theme)
             } else {
-                workspaceShell
+                workspaceShell(theme: theme)
             }
 
             if let toast = appState.toastMessage {
@@ -24,38 +29,54 @@ struct MainWorkspaceView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: appState.toastMessage)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: appState.toastMessage)
         .sheet(isPresented: $appState.showCommandPalette) {
             CommandPaletteSheet(appState: appState)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
         .sheet(isPresented: $appState.showSettingsSheet) {
             SettingsView(appState: appState)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
         .sheet(isPresented: $appState.showNewNotebookSheet) {
-            NewNotebookSheet(appState: appState)
+            NewNotebookSheet(
+                appState: appState,
+                initialProjectID: appState.newNotebookPreferredProjectID ?? appState.activeNotebook?.projectID
+            )
+            .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
         .sheet(isPresented: $appState.showPinSourceSheet) {
             PinSourceSheet(appState: appState)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
+        }
+        .sheet(item: $appState.presentedProjectSheet) { mode in
+            ProjectEditorSheet(appState: appState, mode: mode)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
+        }
+        .sheet(item: $appState.activeRenameTarget) { target in
+            RenameEntitySheet(appState: appState, target: target)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
         .sheet(item: $appState.presentedCitationSheet) { wrapped in
             SourceInspectorSheet(citation: wrapped.citation, appState: appState)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
     }
 
     // MARK: - Primary NavigationSplitView Shell
 
-    private var workspaceShell: some View {
+    private func workspaceShell(theme: ThemePalette) -> some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
-            sidebarContent
-                .navigationSplitViewColumnWidth(min: 252, ideal: 274, max: 320)
+            sidebarContent(theme: theme)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 250, max: 290)
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(OLNTheme.windowBackground)
+                .background(theme.canvas)
         }
         .navigationSplitViewStyle(.balanced)
-        .navigationTitle(appState.selectedSection.title)
-        .navigationSubtitle(appState.activeNotebook?.title ?? "Open Learning Notes")
+        .navigationTitle(appState.activeNotebook?.title ?? "Open Learning Notes")
+        .navigationSubtitle(appState.activeProject?.name ?? "")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
@@ -63,276 +84,351 @@ struct MainWorkspaceView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Search Vault...")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
+                        Text("Search")
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.inkSecondary)
                         KeycapBadge("⌘K")
                     }
-                    .padding(.horizontal, 8)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(Color(nsColor: .controlBackgroundColor))
+                            .fill(theme.card)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                            .strokeBorder(theme.border, lineWidth: 0.75)
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Instant Hybrid Search & Command Palette (⌘K)")
-
-                Button {
-                    Task { await appState.pingAllSources() }
-                } label: {
-                    if appState.isPingingSources {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Label("Ping Docs", systemImage: "antenna.radiowaves.left.and.right")
-                    }
-                }
-                .help("Run zero-LLM conditional HTTP Ping across rolling docs (⇧⌘P)")
-                .disabled(appState.isPingingSources)
-
-                Button {
-                    appState.showPinSourceSheet = true
-                } label: {
-                    Label("Pin Source", systemImage: "pin")
-                }
-                .help("Pin URL, llms.txt, GitHub /docs, PDF, or Markdown")
-
-                Button {
-                    appState.showSettingsSheet = true
-                } label: {
-                    Label("Settings", systemImage: "gearshape")
-                }
-                .help("Backends, API Keys, Vault & Two-DB Diagnostics (⌘,)")
+                .help("Search vault (⌘K)")
             }
         }
     }
 
-    // MARK: - Sidebar
+    // MARK: - Streamlined 250pt Sidebar
 
-    private var sidebarContent: some View {
+    private func sidebarContent(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
-            // Brand + Notebook Picker Header
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
+            // Minimal Brand Header (No noisy "Local" pill)
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.accentSoft)
+                        .frame(width: 24, height: 24)
                     Image(systemName: "brain.head.profile")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(OLNTheme.pinnedTierBlue)
-                    Text("open-learning-notes")
-                        .font(.system(size: 13, weight: .bold))
-                        .tracking(-0.2)
-                    Spacer()
-                    PillBadge(text: "Local", tint: OLNTheme.masteredEmerald)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.accent)
                 }
 
-                HStack(spacing: 6) {
-                    Menu {
-                        ForEach(appState.notebooks) { nb in
-                            Button {
-                                Task { await appState.selectNotebook(nb.id) }
-                            } label: {
-                                HStack {
-                                    Text(nb.title)
-                                    if nb.id == appState.selectedNotebookID {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                        Divider()
-                        Button {
-                            appState.showNewNotebookSheet = true
-                        } label: {
-                            Label("New Notebook...", systemImage: "plus")
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "books.vertical.fill")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                            Text(appState.activeNotebook?.title ?? "Select Notebook")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer()
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
-                        )
-                    }
-                    .menuStyle(.borderlessButton)
+                Text("Open Learning")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
+                    .tracking(-0.2)
 
-                    Button {
-                        appState.showNewNotebookSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                            .frame(width: 26, height: 26)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(Color(nsColor: .controlBackgroundColor))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Create New Notebook")
-                }
+                Spacer()
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.top, 12)
             .padding(.bottom, 10)
 
             Divider()
+                .overlay(theme.border)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // 7 Workspace Tabs
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("WORKSPACE")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 10)
-                            .padding(.bottom, 2)
+                VStack(alignment: .leading, spacing: 18) {
+                    // 1. Projects & Nested Notebooks
+                    projectsSection(theme: theme)
 
-                        ForEach(WorkspaceSection.allCases) { section in
-                            sidebarNavRow(section)
-                        }
-                    }
+                    // 2. Five Concise Workspaces
+                    workspacesSection(theme: theme)
 
-                    Divider()
-                        .padding(.horizontal, 10)
-
-                    // Inline Notebook Source Toggles & Grounding Scope
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("NOTEBOOK SOURCES")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Text("\(appState.selectedSourcesCount)/\(appState.sources.count)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.horizontal, 10)
-
-                        if appState.sources.isEmpty {
-                            Text("No sources pinned yet.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .padding(.horizontal, 10)
-                        } else {
-                            VStack(spacing: 4) {
-                                ForEach(appState.sources) { source in
-                                    sidebarSourceToggleRow(source)
-                                }
-                            }
-                            .padding(.horizontal, 6)
-                        }
-
-                        // Pinned Docs Only & Include My Notes switches
-                        VStack(spacing: 6) {
-                            Toggle(isOn: Binding(
-                                get: { appState.qaGroundingMode == .pinnedOnly },
-                                set: { pinnedOnly in
-                                    let nextMode: StrictGroundingMode = pinnedOnly ? .pinnedOnly : .allSources
-                                    Task { await appState.updateActiveNotebookSettings(groundingMode: nextMode) }
-                                }
-                            )) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "pin.fill")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(OLNTheme.pinnedTierBlue)
-                                    Text("Pinned Docs Only")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-
-                            Toggle(isOn: Binding(
-                                get: { appState.qaIncludeNotes },
-                                set: { include in
-                                    Task { await appState.updateActiveNotebookSettings(includeNotes: include) }
-                                }
-                            )) {
-                                HStack(spacing: 5) {
-                                    Image(systemName: "note.text")
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(OLNTheme.userNotePurple)
-                                    Text("Include My Notes")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                            }
-                            .toggleStyle(.switch)
-                            .controlSize(.mini)
-                        }
-                        .padding(10)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(OLNTheme.subtleBorder.opacity(0.6), lineWidth: 0.75)
-                        )
-                        .padding(.horizontal, 8)
-                    }
+                    // 3. Compact Active Sources Toggle Strip
+                    sourcesToggleSection(theme: theme)
                 }
-                .padding(.vertical, 10)
+                .padding(.vertical, 12)
             }
 
             Divider()
+                .overlay(theme.border)
 
-            // Footer: Settings & Backends + Active Provider Status
-            Button {
-                appState.showSettingsSheet = true
-            } label: {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(activeProviderStatusColor)
-                        .frame(width: 8, height: 8)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Settings & Backends")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(OLNTheme.shortLabel(for: appState.providerSelection.providerKind))
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(.secondary)
+            // Calm Footer: 3-Icon Theme Switcher + Settings
+            sidebarFooter(theme: theme)
+        }
+        .background(theme.sidebar)
+    }
+
+    // MARK: - Projects & Nested Notebooks Section
+
+    private func projectsSection(theme: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("PROJECTS")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.inkTertiary)
+                    .tracking(0.6)
+                Spacer()
+                Menu {
+                    Button {
+                        appState.presentedProjectSheet = .create
+                    } label: {
+                        Label("New Project…", systemImage: "folder.badge.plus")
                     }
-                    Spacer()
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                    Button {
+                        appState.newNotebookPreferredProjectID = appState.activeNotebook?.projectID
+                        appState.showNewNotebookSheet = true
+                    } label: {
+                        Label("New Notebook…", systemImage: "book.closed")
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
-                .contentShape(Rectangle())
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("New Project or Notebook")
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 2)
+
+            ForEach(appState.projects) { project in
+                projectGroup(project, theme: theme)
+            }
+
+            // Show unassigned notebooks cleanly only if any exist
+            if !appState.unassignedNotebooks.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("UNASSIGNED")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(theme.inkTertiary)
+                        .tracking(0.5)
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+
+                    ForEach(appState.unassignedNotebooks) { notebook in
+                        notebookRow(notebook, indented: false, theme: theme)
+                    }
+                }
+            }
         }
     }
 
-    private func sidebarNavRow(_ section: WorkspaceSection) -> some View {
+    private func projectGroup(_ project: Project, theme: ThemePalette) -> some View {
+        let isExpanded = appState.expandedProjectIDs.contains(project.id)
+        let nestedNotebooks = appState.notebooks(inProject: project.id)
+        let projectTint = Color(hexString: project.accentColorHex, fallback: theme.accent)
+        let isHovered = hoveredProjectID == project.id
+
+        return VStack(alignment: .leading, spacing: 1) {
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        appState.toggleProjectExpanded(project.id)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(theme.inkTertiary)
+                            .frame(width: 10)
+
+                        Image(systemName: project.iconName)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(projectTint)
+                            .frame(width: 16)
+
+                        Text(project.name)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Spacer(minLength: 4)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if isHovered {
+                    Button {
+                        appState.newNotebookPreferredProjectID = project.id
+                        appState.showNewNotebookSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.inkSecondary)
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("New Notebook in \(project.name)")
+                } else if !nestedNotebooks.isEmpty {
+                    Text("\(nestedNotebooks.count)")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(theme.inkTertiary)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovered ? theme.hoverRow : Color.clear)
+            )
+            .padding(.horizontal, 6)
+            .onHover { hovering in
+                hoveredProjectID = hovering ? project.id : (hoveredProjectID == project.id ? nil : hoveredProjectID)
+            }
+            .contextMenu {
+                Button {
+                    appState.newNotebookPreferredProjectID = project.id
+                    appState.showNewNotebookSheet = true
+                } label: {
+                    Label("New Notebook…", systemImage: "plus")
+                }
+
+                Divider()
+
+                Button {
+                    appState.activeRenameTarget = .project(project)
+                } label: {
+                    Label("Rename Project…", systemImage: "pencil")
+                }
+
+                Button {
+                    appState.presentedProjectSheet = .edit(project)
+                } label: {
+                    Label("Edit Icon & Color…", systemImage: "paintbrush")
+                }
+
+                Divider()
+
+                Button {
+                    Task { await appState.archiveProject(project) }
+                } label: {
+                    Label("Archive Project", systemImage: "archivebox")
+                }
+
+                Button(role: .destructive) {
+                    Task { await appState.deleteProject(project) }
+                } label: {
+                    Label("Delete Project", systemImage: "trash")
+                }
+            }
+
+            if isExpanded {
+                ForEach(nestedNotebooks) { notebook in
+                    notebookRow(notebook, indented: true, theme: theme)
+                }
+            }
+        }
+    }
+
+    private func notebookRow(_ notebook: NotebookDTO, indented: Bool, theme: ThemePalette) -> some View {
+        let isSelected = appState.selectedNotebookID == notebook.id
+        let isHovered = hoveredNotebookID == notebook.id
+
+        return Button {
+            Task { await appState.selectNotebook(notebook.id) }
+        } label: {
+            HStack(spacing: 7) {
+                Circle()
+                    .fill(isSelected ? theme.accent : theme.inkTertiary.opacity(0.45))
+                    .frame(width: 5, height: 5)
+
+                Text(notebook.title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 4)
+
+                if notebook.dueCardCount > 0 {
+                    Text("\(notebook.dueCardCount)")
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundStyle(isSelected ? theme.accent : theme.inkTertiary)
+                }
+            }
+            .padding(.leading, indented ? 26 : 12)
+            .padding(.trailing, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? theme.selectedRow : (isHovered ? theme.hoverRow : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, 6)
+        .onHover { hovering in
+            hoveredNotebookID = hovering ? notebook.id : (hoveredNotebookID == notebook.id ? nil : hoveredNotebookID)
+        }
+        .contextMenu {
+            if let entity = appState.notebookEntities.first(where: { $0.id == notebook.id }) {
+                Button {
+                    appState.activeRenameTarget = .notebook(entity)
+                } label: {
+                    Label("Rename Notebook…", systemImage: "pencil")
+                }
+            }
+
+            Menu("Move to Project") {
+                ForEach(appState.projects) { project in
+                    Button {
+                        Task { await appState.moveNotebook(notebook.id, toProjectID: project.id) }
+                    } label: {
+                        HStack {
+                            Text(project.name)
+                            if notebook.projectID == project.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                if notebook.projectID != nil {
+                    Divider()
+                    Button("Remove from Project") {
+                        Task { await appState.moveNotebook(notebook.id, toProjectID: nil) }
+                    }
+                }
+            }
+
+            if appState.notebookEntities.count > 1 {
+                Divider()
+                Button(role: .destructive) {
+                    Task { await appState.deleteNotebook(notebook.id) }
+                } label: {
+                    Label("Delete Notebook", systemImage: "trash")
+                }
+            }
+        }
+    }
+
+    // MARK: - 5 Concise Workspaces
+
+    private func workspacesSection(theme: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("WORKSPACE")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(theme.inkTertiary)
+                .tracking(0.6)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 2)
+
+            ForEach(WorkspaceSection.allCases) { section in
+                sidebarNavRow(section, theme: theme)
+            }
+        }
+    }
+
+    private func sidebarNavRow(_ section: WorkspaceSection, theme: ThemePalette) -> some View {
         let isSelected = appState.selectedSection == section
-        let badge = sidebarBadge(for: section)
+        let badge = sidebarBadge(for: section, theme: theme)
 
         return Button {
             appState.selectedSection = section
@@ -340,25 +436,25 @@ struct MainWorkspaceView: View {
             HStack(spacing: 9) {
                 Image(systemName: section.systemImage)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
-                    .frame(width: 18)
+                    .foregroundStyle(isSelected ? theme.accent : theme.inkSecondary)
+                    .frame(width: 17)
 
                 Text(section.title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? Color.primary : Color.primary.opacity(0.85))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkPrimary.opacity(0.82))
                     .lineLimit(1)
 
                 Spacer()
 
                 if let badge {
                     Text(badge.text)
-                        .font(.system(size: 10, weight: .bold, design: .rounded))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .foregroundStyle(badge.filled ? Color.white : badge.tint)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 1.5)
+                        .foregroundStyle(badge.ink)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(badge.filled ? badge.tint : badge.tint.opacity(0.15))
+                                .fill(badge.bg)
                         )
                 }
             }
@@ -366,7 +462,7 @@ struct MainWorkspaceView: View {
             .padding(.vertical, 6.5)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.clear)
+                    .fill(isSelected ? theme.selectedRow : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -374,33 +470,72 @@ struct MainWorkspaceView: View {
         .padding(.horizontal, 6)
     }
 
-    private func sidebarBadge(for section: WorkspaceSection) -> (text: String, tint: Color, filled: Bool)? {
+    private func sidebarBadge(for section: WorkspaceSection, theme: ThemePalette) -> (text: String, ink: Color, bg: Color)? {
         switch section {
         case .qa:
-            return appState.isStreamingQA ? ("Live", OLNTheme.modeAShieldGreen, true) : nil
+            return appState.isStreamingQA ? ("Live", theme.emeraldInk, theme.emeraldBg) : nil
         case .sources:
-            return appState.sources.isEmpty ? nil : ("\(appState.sources.count)", OLNTheme.pinnedTierBlue, false)
-        case .triage:
-            return appState.pendingTriageCount > 0 ? ("\(appState.pendingTriageCount)", OLNTheme.consolidatingAmber, true) : nil
+            let attention = appState.totalSourcesAttentionCount
+            if attention > 0 {
+                return ("\(attention)", theme.indigoInk, theme.indigoBg)
+            }
+            return nil
         case .notes:
-            return appState.notes.isEmpty ? nil : ("\(appState.notes.count)", OLNTheme.userNotePurple, false)
+            return nil
         case .study:
             if appState.totalDueCards > 0 {
-                return ("\(appState.totalDueCards) due", OLNTheme.masteredEmerald, true)
-            } else if !appState.stagedCards.isEmpty {
-                return ("\(appState.stagedCards.count) staged", OLNTheme.consolidatingAmber, false)
+                return ("\(appState.totalDueCards)", theme.emeraldInk, theme.emeraldBg)
             }
             return nil
         case .graph:
-            return appState.concepts.isEmpty ? nil : ("\(appState.concepts.count)", OLNTheme.unexploredSlate, false)
-        case .diffs:
-            return appState.totalStaleCount > 0 ? ("\(appState.totalStaleCount)", OLNTheme.staleIndigo, true) : nil
+            return nil
         }
     }
 
-    private func sidebarSourceToggleRow(_ source: SourceDTO) -> some View {
-        let tierColor = OLNTheme.color(for: source.trustTier)
-        return HStack(spacing: 6) {
+    // MARK: - Compact Sources Toggle Strip
+
+    private func sourcesToggleSection(theme: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("SOURCES")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.inkTertiary)
+                    .tracking(0.6)
+                Spacer()
+                Text("\(appState.selectedSourcesCount)/\(appState.sources.count)")
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.inkTertiary)
+            }
+            .padding(.horizontal, 14)
+
+            if appState.sources.isEmpty {
+                Button {
+                    appState.showPinSourceSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus.circle")
+                            .font(.system(size: 11.5))
+                        Text("Add a source")
+                            .font(.system(size: 12))
+                    }
+                    .foregroundStyle(theme.inkSecondary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(appState.sources) { source in
+                        sidebarSourceToggleRow(source, theme: theme)
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
+        }
+    }
+
+    private func sidebarSourceToggleRow(_ source: SourceDTO, theme: ThemePalette) -> some View {
+        HStack(spacing: 7) {
             Toggle("", isOn: Binding(
                 get: { source.isSelectedForQA },
                 set: { checked in
@@ -412,33 +547,98 @@ struct MainWorkspaceView: View {
             .controlSize(.small)
 
             Button {
-                appState.selectedSection = .sources
+                appState.openSourcesTab(.library)
                 Task { await appState.loadSourceReader(sourceID: source.id) }
             } label: {
                 HStack(spacing: 5) {
                     Text(source.title)
                         .font(.system(size: 11.5))
-                        .foregroundStyle(source.isSelectedForQA ? .primary : .secondary)
+                        .foregroundStyle(source.isSelectedForQA ? theme.inkPrimary : theme.inkTertiary)
                         .lineLimit(1)
                         .truncationMode(.tail)
                     Spacer(minLength: 4)
-                    Text(OLNTheme.shortBadgeTitle(for: source.trustTier))
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(tierColor)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(tierColor.opacity(0.14))
-                        )
+                    if source.trustTier == .pinnedAuthoritative {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 9))
+                            .foregroundStyle(theme.inkTertiary)
+                            .help("Pinned authoritative source")
+                    }
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 3)
-        .help("\(source.title) — \(OLNTheme.badgeTitle(for: source.trustTier))")
+        .padding(.vertical, 3.5)
+    }
+
+    // MARK: - Calm Footer (3-Icon Theme Switcher + Settings)
+
+    private func sidebarFooter(theme: ThemePalette) -> some View {
+        HStack(spacing: 8) {
+            // Compact 3-icon Theme Switcher (Auto / Light / Dark)
+            HStack(spacing: 2) {
+                ForEach(AppearanceMode.allCases) { mode in
+                    let isActive = appState.appearanceMode == mode
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            appState.appearanceMode = mode
+                        }
+                    } label: {
+                        Image(systemName: mode.systemImage)
+                            .font(.system(size: 11, weight: isActive ? .semibold : .regular))
+                            .foregroundStyle(isActive ? theme.inkPrimary : theme.inkTertiary)
+                            .frame(width: 26, height: 22)
+                            .background(
+                                RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                    .fill(isActive ? theme.card : Color.clear)
+                                    .shadow(color: isActive ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Appearance: \(mode.label)")
+                }
+            }
+            .padding(2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .fill(theme.cardMuted)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                    .strokeBorder(theme.border, lineWidth: 0.75)
+            )
+
+            Spacer()
+
+            // Settings button with subtle provider status dot
+            Button {
+                appState.showSettingsSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(activeProviderStatusColor)
+                        .frame(width: 6.5, height: 6.5)
+                    Text("Settings")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.inkSecondary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.cardMuted.opacity(0.6))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Settings & Providers (⌘,)")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     private var activeProviderStatusColor: Color {
@@ -448,7 +648,7 @@ struct MainWorkspaceView: View {
         return OLNTheme.unexploredSlate
     }
 
-    // MARK: - Detail Section Router
+    // MARK: - Detail Section Router (5 Workspaces)
 
     @ViewBuilder
     private var detailContent: some View {
@@ -456,54 +656,217 @@ struct MainWorkspaceView: View {
         case .qa:
             GroundedQAView(appState: appState)
         case .sources:
-            SourcesAndReaderView(appState: appState)
-        case .triage:
-            ReadingTriageView(appState: appState)
+            SourcesWorkspaceView(appState: appState)
         case .notes:
             NotesWorkspaceView(appState: appState)
         case .study:
             StudyHubView(appState: appState)
         case .graph:
             MasteryGraphView(appState: appState)
-        case .diffs:
-            UpstreamDiffsView(appState: appState)
         }
     }
 
     // MARK: - Boot States
 
-    private var bootingView: some View {
+    private func bootingView(theme: ThemePalette) -> some View {
         VStack(spacing: 14) {
             ProgressView()
-                .controlSize(.large)
-            Text("Opening OpenLearningVault...")
-                .font(.headline)
+                .controlSize(.regular)
+            Text("Opening vault…")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
             Text(appState.vaultURL.path)
-                .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(theme.inkTertiary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.canvas)
     }
 
-    private func bootErrorView(_ message: String) -> some View {
+    private func bootErrorView(_ message: String, theme: ThemePalette) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "exclamationmark.octagon.fill")
-                .font(.system(size: 36))
-                .foregroundStyle(OLNTheme.fragileCoral)
+                .font(.system(size: 34))
+                .foregroundStyle(theme.coralInk)
             Text("Unable to Open Vault")
-                .font(.title2.bold())
+                .font(.title3.bold())
+                .foregroundStyle(theme.inkPrimary)
             Text(message)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.inkSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 460)
-            Button("Retry Opening Vault") {
+                .frame(maxWidth: 440)
+            Button("Retry") {
                 Task { await appState.boot(vaultURL: appState.vaultURL) }
             }
             .buttonStyle(.borderedProminent)
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.canvas)
+    }
+}
+
+// MARK: - Project Create / Edit Sheet
+
+struct ProjectEditorSheet: View {
+    @Bindable var appState: AppState
+    let mode: ProjectSheetMode
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var name: String = ""
+    @State private var summary: String = ""
+    @State private var iconName: String = "folder"
+    @State private var accentColorHex: String = "#3B82F6"
+
+    private var isEditing: Bool {
+        if case .edit = mode { return true }
+        return false
+    }
+
+    var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+        let selectedAccent = Color(hexString: accentColorHex, fallback: theme.accent)
+
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                HStack(spacing: 9) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(selectedAccent.opacity(0.14))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: iconName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(selectedAccent)
+                    }
+                    Text(isEditing ? "Edit Project" : "New Project")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                }
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Name")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    TextField("e.g., Distributed Systems", text: $name)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Description (optional)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    TextField("Short focus or scope note", text: $summary)
+                        .textFieldStyle(.roundedBorder)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Accent Color")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    HStack(spacing: 10) {
+                        ForEach(OLNTheme.projectAccentSwatches, id: \.self) { hex in
+                            let swatch = Color(hexString: hex)
+                            let isChosen = accentColorHex.caseInsensitiveCompare(hex) == .orderedSame
+                            Button {
+                                accentColorHex = hex
+                            } label: {
+                                Circle()
+                                    .fill(swatch)
+                                    .frame(width: 22, height: 22)
+                                    .overlay(
+                                        Circle()
+                                            .strokeBorder(theme.inkPrimary, lineWidth: isChosen ? 2 : 0)
+                                            .padding(-3)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Icon")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
+                        ForEach(OLNTheme.projectIconChoices, id: \.self) { sym in
+                            let isChosen = iconName == sym
+                            Button {
+                                iconName = sym
+                            } label: {
+                                Image(systemName: sym)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(isChosen ? selectedAccent : theme.inkSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 32)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(isChosen ? selectedAccent.opacity(0.14) : theme.cardMuted)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(isChosen ? selectedAccent.opacity(0.5) : theme.border, lineWidth: 0.8)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button(isEditing ? "Save Changes" : "Create Project") {
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    Task {
+                        switch mode {
+                        case .create:
+                            await appState.createProject(
+                                name: trimmed,
+                                summary: summary,
+                                iconName: iconName,
+                                accentColorHex: accentColorHex
+                            )
+                        case .edit(var existing):
+                            existing.name = trimmed
+                            existing.summary = summary
+                            existing.iconName = iconName
+                            existing.accentColorHex = accentColorHex
+                            await appState.updateProject(existing)
+                        }
+                        dismiss()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 420)
+        .background(theme.card)
+        .onAppear {
+            if case .edit(let project) = mode {
+                name = project.name
+                summary = project.summary
+                iconName = project.iconName
+                accentColorHex = project.accentColorHex
+            }
+        }
     }
 }
 
@@ -511,48 +874,95 @@ struct MainWorkspaceView: View {
 
 struct NewNotebookSheet: View {
     @Bindable var appState: AppState
+    let initialProjectID: ULID?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var title: String = ""
+    @State private var selectedProjectID: ULID?
     @State private var targetRetention: Double = 0.90
     @State private var dailyNewLimit: Int = 15
     @State private var groundingMode: StrictGroundingMode = .allSources
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let theme = ThemePalette.resolve(colorScheme)
+
+        VStack(alignment: .leading, spacing: 18) {
             HStack {
-                Label("Create Learning Notebook", systemImage: "books.vertical.fill")
-                    .font(.title3.bold())
+                Text("New Notebook")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
                 Spacer()
                 Button { dismiss() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
                 }
                 .buttonStyle(.plain)
             }
 
-            Form {
-                TextField("Notebook Title", text: $title, prompt: Text("e.g., Rust Async & Tokio Internals"))
-
-                Picker("Default Grounding Mode", selection: $groundingMode) {
-                    Text("Pinned Authoritative Docs Only").tag(StrictGroundingMode.pinnedOnly)
-                    Text("All Selected Sources (Closed-World)").tag(StrictGroundingMode.allSources)
-                    Text("Augmented (Beyond Sources Badged)").tag(StrictGroundingMode.augmented)
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Title")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    TextField("e.g., Rust Async & Tokio Internals", text: $title)
+                        .textFieldStyle(.roundedBorder)
                 }
 
-                VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Project")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
+                        Picker("Project", selection: $selectedProjectID) {
+                            Text("No Project").tag(ULID?.none)
+                            ForEach(appState.projects) { project in
+                                Text(project.name).tag(ULID?.some(project.id))
+                            }
+                        }
+                        .labelsHidden()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Answer Scope")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
+                        Picker("Scope", selection: $groundingMode) {
+                            Text("Pinned only").tag(StrictGroundingMode.pinnedOnly)
+                            Text("All selected").tag(StrictGroundingMode.allSources)
+                            Text("Open knowledge").tag(StrictGroundingMode.augmented)
+                        }
+                        .labelsHidden()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Divider()
+                    .overlay(theme.border)
+
+                VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("FSRS-6 Target Retention")
+                        Text("Target Retention")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
                         Spacer()
                         Text(OLNFormatters.percentage(targetRetention))
-                            .font(.callout.monospacedDigit().bold())
+                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(theme.inkPrimary)
                     }
                     Slider(value: $targetRetention, in: 0.80...0.95, step: 0.01)
                 }
 
-                Stepper("Daily New Card Cap: \(dailyNewLimit)/day", value: $dailyNewLimit, in: 1...50)
+                Stepper(
+                    "Daily new cards: \(dailyNewLimit)",
+                    value: $dailyNewLimit,
+                    in: 1...50
+                )
+                .font(.system(size: 12.5))
+                .foregroundStyle(theme.inkPrimary)
             }
-            .formStyle(.grouped)
 
             HStack {
                 Spacer()
@@ -564,6 +974,7 @@ struct NewNotebookSheet: View {
                     Task {
                         await appState.createNotebook(
                             title: trimmed,
+                            projectID: selectedProjectID,
                             targetRetention: targetRetention,
                             dailyNewLimit: dailyNewLimit,
                             groundingMode: groundingMode
@@ -576,7 +987,60 @@ struct NewNotebookSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
+        .padding(22)
+        .frame(width: 440)
+        .background(theme.card)
+        .onAppear {
+            selectedProjectID = initialProjectID
+        }
+    }
+}
+
+// MARK: - Lightweight Rename Sheet (Projects, Notebooks, Conversations)
+
+struct RenameEntitySheet: View {
+    @Bindable var appState: AppState
+    let target: RenameTarget
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var draftName: String = ""
+
+    var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
+        VStack(alignment: .leading, spacing: 16) {
+            Text(target.sheetTitle)
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
+
+            TextField("Name", text: $draftName)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit { save() }
+
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save") { save() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(draftName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 360)
+        .background(theme.card)
+        .onAppear {
+            draftName = target.initialName
+        }
+    }
+
+    private func save() {
+        let trimmed = draftName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        Task {
+            await appState.applyRename(target: target, newName: trimmed)
+            dismiss()
+        }
     }
 }

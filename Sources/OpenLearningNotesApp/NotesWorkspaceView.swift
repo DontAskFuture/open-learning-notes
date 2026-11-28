@@ -6,6 +6,8 @@ import SwiftUI
 
 struct NotesWorkspaceView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
+
     @State private var noteSearchFilter: String = ""
     @State private var showNewNotePopover: Bool = false
     @State private var newNoteTitle: String = ""
@@ -22,44 +24,60 @@ struct NotesWorkspaceView: View {
     }
 
     var body: some View {
-        HSplitView {
-            notesListColumn
-                .frame(minWidth: 230, idealWidth: 265, maxWidth: 320)
+        let theme = ThemePalette.resolve(colorScheme)
 
-            noteEditorColumn
+        HSplitView {
+            notesListColumn(theme: theme)
+                .frame(minWidth: 224, idealWidth: 248, maxWidth: 300)
+
+            noteEditorColumn(theme: theme)
                 .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
 
             if showRightInspector {
-                backlinksInspectorColumn
-                    .frame(minWidth: 230, idealWidth: 270, maxWidth: 330)
+                backlinksInspectorColumn(theme: theme)
+                    .frame(minWidth: 230, idealWidth: 260, maxWidth: 320)
             }
         }
+        .background(theme.canvas)
     }
 
     // MARK: - Left Notes List
 
-    private var notesListColumn: some View {
+    private func notesListColumn(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Text("Notes (\(appState.notes.count))")
-                    .font(.system(size: 13.5, weight: .bold))
+                Text("Notes")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
                 Spacer()
                 Button {
                     newNoteTitle = ""
                     showNewNotePopover = true
                 } label: {
-                    Label("New", systemImage: "square.and.pencil")
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.card)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.75)
+                        )
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(.plain)
+                .help("New Note (⌘N)")
                 .popover(isPresented: $showNewNotePopover, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Create Canonical Markdown Note")
-                            .font(.headline)
-                        TextField("Note Title", text: $newNoteTitle, prompt: Text("e.g., Cooperative Cancellation Notes"))
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("New Note")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                        TextField("Title", text: $newNoteTitle, prompt: Text("e.g., Cooperative Cancellation"))
                             .textFieldStyle(.roundedBorder)
-                            .frame(width: 280)
-                        Picker("Note Type", selection: $newNoteType) {
+                            .frame(width: 260)
+                        Picker("Type", selection: $newNoteType) {
                             Text("Concept").tag(NoteType.concept)
                             Text("Literature").tag(NoteType.literature)
                             Text("Synthesis").tag(NoteType.synthesis)
@@ -83,183 +101,208 @@ struct NotesWorkspaceView: View {
                         }
                     }
                     .padding(14)
+                    .background(theme.card)
                 }
             }
-            .padding(12)
-            .background(OLNTheme.cardBackground)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
 
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.inkTertiary)
                     .font(.system(size: 11))
-                TextField("Filter notes...", text: $noteSearchFilter)
+                TextField("Filter notes…", text: $noteSearchFilter)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
+                    .foregroundStyle(theme.inkPrimary)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 9)
             .padding(.vertical, 6)
-            .background(OLNTheme.editorBackground)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.inputSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(theme.border, lineWidth: 0.75)
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 10)
 
             Divider()
+                .overlay(theme.border)
 
             ScrollView {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: 4) {
                     ForEach(filteredNotes) { note in
-                        noteListRow(note)
+                        noteListRow(note, theme: theme)
                     }
                 }
                 .padding(8)
             }
         }
-        .background(OLNTheme.windowBackground)
+        .background(theme.rail)
     }
 
-    private func noteListRow(_ note: Note) -> some View {
+    private func noteListRow(_ note: Note, theme: ThemePalette) -> some View {
         let isSelected = appState.selectedNoteID == note.id
+
         return Button {
             Task { await appState.selectNote(note.id) }
         } label: {
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(note.title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.primary)
+                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(theme.inkPrimary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
-                    Spacer()
+                    Spacer(minLength: 4)
                     if note.stalenessStatus.requiresReview {
                         Circle()
                             .fill(OLNTheme.staleIndigo)
-                            .frame(width: 8, height: 8)
-                            .help("Contains stale citation anchor awaiting upstream review")
+                            .frame(width: 6.5, height: 6.5)
+                            .help("Contains a citation whose source changed upstream")
                     }
                 }
 
                 HStack(spacing: 6) {
-                    PillBadge(text: note.noteType.rawValue.capitalized, tint: OLNTheme.userNotePurple)
-                    Spacer()
+                    Text(note.noteType.rawValue.capitalized)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("·")
+                        .foregroundStyle(theme.inkTertiary)
                     Text(OLNFormatters.relativeDate(note.updatedAt))
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.inkTertiary)
                 }
             }
-            .padding(10)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? Color.accentColor.opacity(0.12) : OLNTheme.cardBackground)
+                    .fill(isSelected ? theme.card : Color.clear)
+                    .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 3, y: 1)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : OLNTheme.subtleBorder, lineWidth: isSelected ? 1.2 : 0.75)
+                    .strokeBorder(isSelected ? theme.borderStrong : Color.clear, lineWidth: 0.75)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Center TextKit 2 Markdown Editor
+    // MARK: - Center Calm TextKit 2 Editor
 
-    private var noteEditorColumn: some View {
+    private func noteEditorColumn(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
             if let doc = appState.activeNoteDocument {
-                // Editor Header Bar
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center, spacing: 8) {
+                // Calm Minimal Editor Header
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(alignment: .center, spacing: 10) {
                         Text(doc.note.title)
-                            .font(.system(size: 16, weight: .bold))
+                            .font(.system(size: 16.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
                             .lineLimit(1)
                             .layoutPriority(1)
 
                         Spacer(minLength: 8)
 
-                        // [[wikilink]] Quick-Insert Popover
                         Button {
                             wikilinkQuery = ""
                             showWikilinkPopover = true
                         } label: {
-                            Label("[[Wikilink]]", systemImage: "link.badge.plus")
+                            Label("[[Link]]", systemImage: "link")
+                                .font(.system(size: 11.5, weight: .medium))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .popover(isPresented: $showWikilinkPopover, arrowEdge: .bottom) {
-                            wikilinkInsertPopover
+                            wikilinkInsertPopover(theme: theme)
                         }
-
-                        Button {
-                            Task { await appState.saveActiveNoteNow() }
-                        } label: {
-                            Label("Save", systemImage: "square.and.arrow.down")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
 
                         Button {
                             let url = appState.vaultURL.appendingPathComponent(doc.note.fileRelPath)
                             NSWorkspace.shared.activateFileViewerSelecting([url])
                         } label: {
                             Image(systemName: "folder")
+                                .font(.system(size: 11.5))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help("Reveal canonical .md file in Finder (Obsidian / VS Code compatible)")
+                        .help("Reveal Markdown file in Finder")
 
                         Button {
-                            showRightInspector.toggle()
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showRightInspector.toggle()
+                            }
                         } label: {
                             Image(systemName: "sidebar.right")
+                                .font(.system(size: 11.5))
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .help("Toggle Backlinks & Graph Panel")
+                        .help(showRightInspector ? "Hide Inspector" : "Show Inspector")
                     }
 
-                    // Full-width metadata strip (never squeezed by toolbar buttons)
-                    HStack(spacing: 6) {
-                        PillBadge(text: doc.note.noteType.rawValue.capitalized, tint: OLNTheme.userNotePurple)
-                        PillBadge(text: "TextKit 2", systemImage: "bolt.fill", tint: OLNTheme.masteredEmerald)
+                    // Clean Metadata Line (Type · Path · Saved)
+                    HStack(spacing: 8) {
+                        SoftBadge(
+                            text: doc.note.noteType.rawValue.capitalized,
+                            ink: theme.purpleInk,
+                            background: theme.purpleBg
+                        )
+
                         if doc.note.stalenessStatus.requiresReview {
                             Button {
-                                appState.selectedSection = .diffs
+                                appState.openSourcesTab(.updates)
                             } label: {
-                                PillBadge(
-                                    text: "Stale Citation",
-                                    systemImage: "exclamationmark.triangle.fill",
-                                    tint: OLNTheme.staleIndigo,
-                                    filled: true
+                                SoftBadge(
+                                    text: "Source updated",
+                                    systemImage: "arrow.triangle.2.circlepath",
+                                    ink: theme.indigoInk,
+                                    background: theme.indigoBg
                                 )
                             }
                             .buttonStyle(.plain)
                         }
+
                         Text(doc.note.fileRelPath)
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.inkTertiary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                            .layoutPriority(1)
+
                         Text("·")
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(theme.inkTertiary)
+
                         Text(appState.noteSaveStatus)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundStyle(OLNTheme.masteredEmerald)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.emeraldInk)
                             .fixedSize()
+
                         Spacer(minLength: 0)
                     }
 
-                    // Interactive Citation Pills Bar (hover = quote preview; click = <100 ms Source Reader jump!)
+                    // Subtle Compact Citation Chips (no noisy uppercase banner!)
                     if !doc.anchors.isEmpty {
-                        citationPillsBar(doc: doc)
+                        citationStrip(doc: doc, theme: theme)
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(OLNTheme.cardBackground)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 12)
+                .background(theme.editorSurface)
 
                 Divider()
+                    .overlay(theme.border)
 
-                // Real AppKit TextKit 2 NSTextView
+                // Adaptive Light/Dark TextKit 2 NSTextView
                 TextKit2MarkdownEditor(
                     text: $appState.activeNoteBodyDraft,
                     pendingInsertion: $appState.pendingEditorInsertion,
+                    colorScheme: colorScheme,
                     onTextEdited: { newBody in
                         appState.updateActiveNoteBody(newBody)
                     }
@@ -268,108 +311,79 @@ struct NotesWorkspaceView: View {
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "square.and.pencil")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.tertiary)
-                    Text("Select or Create a Markdown Note")
-                        .font(.headline)
-                    Button("Create Note (⌘N)") {
+                        .font(.system(size: 28))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("Select or create a note")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
+                    Button("New Note") {
                         Task { await appState.createNewNote() }
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.editorSurface)
             }
         }
     }
 
-    // MARK: - Interactive Citation Pills Bar
+    // MARK: - Subtle Citation Strip
 
-    private func citationPillsBar(doc: NoteDocument) -> some View {
+    private func citationStrip(doc: NoteDocument, theme: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text("VERIFIED W3C CITATION PILLS")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.tertiary)
-                Text("(hover for verbatim quote · click to jump to source)")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.tertiary)
-            }
-
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     ForEach(doc.anchors) { anchor in
-                        let citationKey = doc.citations.first?.citationKey ?? "cite"
                         let isStale = anchor.anchorStatus.requiresReview
-                        let tint = isStale ? OLNTheme.staleIndigo : OLNTheme.pinnedTierBlue
+                        let leaf = anchor.headingPath.components(separatedBy: " > ").last ?? anchor.headingPath
+                        let ink = isStale ? theme.indigoInk : theme.blueInk
+                        let bg = isStale ? theme.indigoBg : theme.blueBg
 
                         Button {
                             Task { await appState.inspectAnchor(anchorID: anchor.id, openInSheet: true) }
                         } label: {
                             HStack(spacing: 5) {
-                                Image(systemName: isStale ? "exclamationmark.triangle.fill" : "bookmark.fill")
-                                    .font(.system(size: 10))
-                                Text("§ \(anchor.headingPath.components(separatedBy: " > ").last ?? anchor.headingPath)")
-                                    .font(.system(size: 11, weight: .semibold))
+                                Image(systemName: isStale ? "exclamationmark.circle.fill" : "bookmark")
+                                    .font(.system(size: 9.5))
+                                Text(leaf)
+                                    .font(.system(size: 11, weight: .medium))
                                     .lineLimit(1)
-                                Text(isStale ? "Stale" : "Intact")
-                                    .font(.system(size: 9.5, weight: .bold))
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(Capsule().fill(tint.opacity(0.18)))
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .foregroundStyle(tint)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(tint.opacity(0.10))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(tint.opacity(0.35), lineWidth: 0.8)
-                            )
+                            .padding(.horizontal, 8.5)
+                            .padding(.vertical, 4)
+                            .foregroundStyle(ink)
+                            .background(Capsule(style: .continuous).fill(bg))
                         }
                         .buttonStyle(.plain)
                         .onHover { hovering in
                             hoveredAnchorID = hovering ? anchor.id : (hoveredAnchorID == anchor.id ? nil : hoveredAnchorID)
                         }
-                        .help("[\(citationKey)] \(anchor.headingPath)\n“\(anchor.quoteExact)”")
+                        .help("“\(anchor.quoteExact)”")
                     }
                 }
             }
 
             if let hoveredID = hoveredAnchorID,
                let hoveredAnchor = doc.anchors.first(where: { $0.id == hoveredID }) {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "quote.opening")
-                        .foregroundStyle(hoveredAnchor.anchorStatus.requiresReview ? OLNTheme.staleIndigo : OLNTheme.pinnedTierBlue)
-                        .font(.system(size: 11))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(hoveredAnchor.headingPath)
-                            .font(.system(size: 10.5, weight: .bold))
-                        Text("“\(hoveredAnchor.quoteExact)”")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(3)
-                    }
-                    Spacer()
-                }
-                .padding(8)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(OLNTheme.editorBackground)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
-                )
+                Text("“\(hoveredAnchor.quoteExact)”")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.inkSecondary)
+                    .lineLimit(2)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.cardMuted)
+                    )
             }
         }
     }
 
-    // MARK: - [[Wikilink]] Quick-Insert Popover
+    // MARK: - [[Link]] Insert Popover
 
-    private var wikilinkInsertPopover: some View {
+    private func wikilinkInsertPopover(theme: ThemePalette) -> some View {
         let q = wikilinkQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let matchingConcepts = appState.concepts.filter {
             q.isEmpty || $0.canonicalName.lowercased().contains(q) || $0.slug.lowercased().contains(q)
@@ -379,35 +393,37 @@ struct NotesWorkspaceView: View {
         }
 
         return VStack(alignment: .leading, spacing: 10) {
-            Text("Insert [[Wikilink]] or Typed Edge")
-                .font(.headline)
+            Text("Insert Link")
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
 
-            TextField("Filter concepts & notes...", text: $wikilinkQuery)
+            TextField("Filter concepts & notes…", text: $wikilinkQuery)
                 .textFieldStyle(.roundedBorder)
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 6) {
                     if !matchingConcepts.isEmpty {
                         Text("CONCEPTS")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.inkTertiary)
                         ForEach(matchingConcepts) { concept in
                             HStack(spacing: 6) {
                                 Circle()
                                     .fill(OLNTheme.color(for: concept.cachedMasteryState))
-                                    .frame(width: 8, height: 8)
+                                    .frame(width: 7, height: 7)
                                 Text(concept.canonicalName)
                                     .font(.system(size: 12))
+                                    .foregroundStyle(theme.inkPrimary)
                                     .lineLimit(1)
                                 Spacer()
-                                Button("[[Link]]") {
+                                Button("Link") {
                                     appState.insertTextIntoActiveNote("[[\(concept.canonicalName)]]")
                                     showWikilinkPopover = false
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
 
-                                Button("prereq::") {
+                                Button("Prereq") {
                                     appState.insertTextIntoActiveNote("prereq:: [[\(concept.canonicalName)]]\n")
                                     showWikilinkPopover = false
                                 }
@@ -419,16 +435,17 @@ struct NotesWorkspaceView: View {
 
                     if !matchingNotes.isEmpty {
                         Text("NOTES")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.inkTertiary)
                             .padding(.top, 4)
                         ForEach(matchingNotes) { note in
                             HStack(spacing: 6) {
                                 Image(systemName: "doc.text")
-                                    .font(.system(size: 11))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(theme.inkSecondary)
                                 Text(note.title)
                                     .font(.system(size: 12))
+                                    .foregroundStyle(theme.inkPrimary)
                                     .lineLimit(1)
                                 Spacer()
                                 Button("Insert") {
@@ -442,60 +459,55 @@ struct NotesWorkspaceView: View {
                     }
                 }
             }
-            .frame(height: 220)
+            .frame(height: 210)
         }
         .padding(14)
-        .frame(width: 340)
+        .frame(width: 330)
+        .background(theme.card)
     }
 
-    // MARK: - Right Live Backlinks & Outgoing Wikilinks Panel
+    // MARK: - Collapsible Right Backlinks & Concepts Inspector
 
-    private var backlinksInspectorColumn: some View {
+    private func backlinksInspectorColumn(theme: ThemePalette) -> some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                // Live Backlinks Panel
+            VStack(alignment: .leading, spacing: 18) {
+                // Backlinks
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Label("Backlinks (\(appState.activeNoteBacklinks.count))", systemImage: "arrow.uturn.backward.circle.fill")
-                            .font(.system(size: 12.5, weight: .bold))
-                        Spacer()
-                    }
+                    Text("BACKLINKS (\(appState.activeNoteBacklinks.count))")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.inkTertiary)
+                        .tracking(0.6)
 
                     if appState.activeNoteBacklinks.isEmpty {
-                        Text("No incoming [[wikilinks]] reference this note yet.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("No notes link here yet.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.inkTertiary)
                     } else {
                         ForEach(appState.activeNoteBacklinks) { backlink in
                             Button {
                                 Task { await appState.selectNote(backlink.sourceNote.id) }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "doc.text.fill")
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(OLNTheme.userNotePurple)
-                                        Text(backlink.sourceNote.title)
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                    }
+                                    Text(backlink.sourceNote.title)
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(theme.inkPrimary)
+                                        .lineLimit(1)
                                     if let snippet = backlink.contextSnippet {
                                         Text(snippet)
                                             .font(.system(size: 11))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(theme.inkSecondary)
                                             .lineLimit(3)
                                     }
                                 }
-                                .padding(9)
+                                .padding(10)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .background(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(OLNTheme.cardBackground)
+                                        .fill(theme.card)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                                        .strokeBorder(theme.border, lineWidth: 0.75)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -503,24 +515,28 @@ struct NotesWorkspaceView: View {
                     }
                 }
 
-                Divider()
-
-                // Outgoing Wikilinks extracted from canonical Markdown
                 if let doc = appState.activeNoteDocument {
+                    Divider()
+                        .overlay(theme.border)
+
+                    // Outgoing Links
                     VStack(alignment: .leading, spacing: 8) {
-                        Label("Outgoing Links (\(doc.wikilinks.count))", systemImage: "link")
-                            .font(.system(size: 12.5, weight: .bold))
+                        Text("OUTGOING LINKS (\(doc.wikilinks.count))")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.inkTertiary)
+                            .tracking(0.6)
 
                         if doc.wikilinks.isEmpty {
-                            Text("Add [[Concept]] or prereq:: [[Topic]] links to build the pedagogical graph.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("Use [[Concept]] or prereq:: [[Topic]] to connect notes.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.inkTertiary)
                         } else {
                             ForEach(Array(doc.wikilinks.enumerated()), id: \.offset) { _, link in
                                 HStack(spacing: 6) {
-                                    PillBadge(text: OLNTheme.label(for: link.edgeType), tint: OLNTheme.pinnedTierBlue)
+                                    SoftBadge(text: OLNTheme.label(for: link.edgeType), ink: theme.blueInk, background: theme.blueBg)
                                     Text(link.target)
-                                        .font(.system(size: 11.5, weight: .medium))
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(theme.inkPrimary)
                                         .lineLimit(1)
                                     Spacer()
                                 }
@@ -529,55 +545,64 @@ struct NotesWorkspaceView: View {
                     }
 
                     Divider()
+                        .overlay(theme.border)
 
-                    // Linked Concepts & Quick 2-Hop Ego Jump
+                    // Linked Concepts
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Label("Linked Concepts", systemImage: "point.3.connected.trianglepath.dotted")
-                                .font(.system(size: 12.5, weight: .bold))
+                            Text("CONCEPTS")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(theme.inkTertiary)
+                                .tracking(0.6)
                             Spacer()
-                            Button("2-Hop Ego") {
+                            Button("Focus Graph") {
                                 Task {
                                     await appState.focusEgoGraph(on: GraphNodeRef(kind: .note, id: doc.note.id))
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.accent)
                         }
 
                         let linkedConcepts = appState.concepts.filter { doc.note.conceptIDs.contains($0.id) }
                         if linkedConcepts.isEmpty {
-                            Text("Link concepts via frontmatter or [[wikilinks]].")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text("No linked concepts yet.")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.inkTertiary)
                         } else {
                             ForEach(linkedConcepts) { concept in
                                 HStack(spacing: 8) {
                                     Circle()
                                         .fill(OLNTheme.color(for: concept.cachedMasteryState))
-                                        .frame(width: 9, height: 9)
+                                        .frame(width: 7.5, height: 7.5)
                                     VStack(alignment: .leading, spacing: 1) {
                                         Text(concept.canonicalName)
-                                            .font(.system(size: 12, weight: .semibold))
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(theme.inkPrimary)
                                             .lineLimit(1)
-                                        Text("\(OLNTheme.label(for: concept.cachedMasteryState)) · \(concept.activeItemCount) card(s)")
+                                        Text("\(OLNTheme.label(for: concept.cachedMasteryState)) · \(concept.activeItemCount) card\(concept.activeItemCount == 1 ? "" : "s")")
                                             .font(.system(size: 10.5))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(theme.inkTertiary)
                                     }
                                     Spacer()
                                 }
-                                .padding(8)
+                                .padding(9)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(OLNTheme.cardBackground)
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(theme.card)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(theme.border, lineWidth: 0.75)
                                 )
                             }
                         }
                     }
                 }
             }
-            .padding(12)
+            .padding(14)
         }
-        .background(OLNTheme.windowBackground)
+        .background(theme.rail)
     }
 }

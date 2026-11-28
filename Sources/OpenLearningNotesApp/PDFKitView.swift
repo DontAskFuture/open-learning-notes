@@ -2,12 +2,13 @@ import AppKit
 import PDFKit
 import SwiftUI
 
-/// Native AppKit `PDFView` wrapped for SwiftUI with programmatic page jumping and
-/// verbatim citation excerpt highlighting (<100 ms verification jump, PRD §3.3 / FR-1.4).
+/// Native AppKit `PDFView` wrapped for SwiftUI with adaptive Light/Dark background,
+/// programmatic page jumping, and verbatim citation excerpt highlighting.
 struct PDFKitView: NSViewRepresentable {
     let data: Data
     var targetPageNumber: Int?
     var highlightQuote: String?
+    var colorScheme: ColorScheme = .light
 
     final class Coordinator {
         var lastDataHash: Int?
@@ -25,13 +26,20 @@ struct PDFKitView: NSViewRepresentable {
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.displaysPageBreaks = true
-        pdfView.backgroundColor = .textBackgroundColor
+        applyAppearance(to: pdfView)
         applyDocumentAndHighlight(to: pdfView, coordinator: context.coordinator)
         return pdfView
     }
 
     func updateNSView(_ nsView: PDFView, context: Context) {
+        applyAppearance(to: nsView)
         applyDocumentAndHighlight(to: nsView, coordinator: context.coordinator)
+    }
+
+    private func applyAppearance(to pdfView: PDFView) {
+        pdfView.backgroundColor = colorScheme == .dark
+            ? NSColor(srgbRed: 0.071, green: 0.075, blue: 0.086, alpha: 1.0) // #121316
+            : NSColor(srgbRed: 0.976, green: 0.980, blue: 0.984, alpha: 1.0) // #F9FAFB
     }
 
     private func applyDocumentAndHighlight(to pdfView: PDFView, coordinator: Coordinator) {

@@ -8,6 +8,7 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var selectedAPIProvider: DirectAPIProvider = .anthropic
     @State private var apiKeyDraft: String = ""
@@ -15,38 +16,38 @@ struct SettingsView: View {
     @State private var isExportingBackup: Bool = false
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(spacing: 0) {
-            // Header
             HStack {
-                Label("Settings, Backends & Two-DB Vault Diagnostics", systemImage: "gearshape.2.fill")
-                    .font(.title3.bold())
+                Text("Settings")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
                 Spacer()
                 Button("Done") { dismiss() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .keyboardShortcut(.cancelAction)
             }
-            .padding(16)
-            .background(OLNTheme.cardBackground)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+            .background(theme.card)
 
             Divider()
+                .overlay(theme.border)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // 1. Live Provider Health & Default Selection
-                    providersSection
-
-                    // 2. BYOK Direct API Keys (Keychain)
-                    byokAPIKeySection
-
-                    // 3. Vault Location, Two-DB Durability Proof & Deep Idle
-                    vaultAndStorageSection
+                VStack(alignment: .leading, spacing: 16) {
+                    appearanceSection(theme: theme)
+                    providersSection(theme: theme)
+                    byokAPIKeySection(theme: theme)
+                    vaultAndStorageSection(theme: theme)
                 }
                 .padding(20)
             }
         }
-        .frame(width: 720, height: 640)
-        .background(OLNTheme.windowBackground)
+        .frame(width: 660, height: 620)
+        .background(theme.canvas)
         .onAppear {
             selectedAPIProvider = appState.providerSelection.directAPIProvider
             if appState.providerHealths.isEmpty {
@@ -55,14 +56,42 @@ struct SettingsView: View {
         }
     }
 
-    // MARK: - 1. LLM Backends & Live Health
+    // MARK: - Appearance
 
-    private var providersSection: some View {
-        SurfaceCard(padding: 16) {
+    private func appearanceSection(theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 16, cornerRadius: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Appearance")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    Text("Switch between automatic system appearance, Light, or Dark mode.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.inkSecondary)
+                }
+                Spacer()
+                Picker("Appearance", selection: $appState.appearanceMode) {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Label(mode.label, systemImage: mode.systemImage).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 220)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: - Model Providers & Health
+
+    private func providersSection(theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 16, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Label("BYO Coding CLIs & Direct API Health (Mode A Zero-Tool)", systemImage: "cpu.fill")
-                        .font(.system(size: 14, weight: .bold))
+                    Text("Model Providers")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
                     Spacer()
                     Button {
                         Task { await appState.refreshProviderHealth() }
@@ -71,7 +100,7 @@ struct SettingsView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Label("Re-Check Health", systemImage: "arrow.clockwise")
+                            Label("Refresh", systemImage: "arrow.clockwise")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -79,21 +108,20 @@ struct SettingsView: View {
                     .disabled(appState.isCheckingProviders)
                 }
 
-                // Default Provider & Reasoning Effort Selector
                 HStack(spacing: 12) {
-                    Picker("Active Provider", selection: Binding(
+                    Picker("Provider", selection: Binding(
                         get: { appState.providerSelection.providerKind },
                         set: { kind in
                             Task { await appState.selectProvider(kind: kind) }
                         }
                     )) {
-                        Text("Claude Code (claude)").tag(ProviderKind.claudeCode)
-                        Text("Antigravity (agy acp)").tag(ProviderKind.antigravity)
-                        Text("BYOK Direct API").tag(ProviderKind.directAPI)
+                        Text("Claude Code").tag(ProviderKind.claudeCode)
+                        Text("Antigravity").tag(ProviderKind.antigravity)
+                        Text("Direct API").tag(ProviderKind.directAPI)
                     }
-                    .frame(width: 300)
+                    .frame(width: 220)
 
-                    Picker("Reasoning Effort", selection: Binding(
+                    Picker("Reasoning", selection: Binding(
                         get: { appState.providerSelection.effort },
                         set: { effort in
                             Task {
@@ -108,113 +136,99 @@ struct SettingsView: View {
                             Text(effort.rawValue.capitalized).tag(effort)
                         }
                     }
-                    .frame(width: 200)
+                    .frame(width: 190)
                     Spacer()
                 }
                 .controlSize(.small)
 
-                // Live ProviderHealth Cards
                 VStack(spacing: 8) {
-                    let orderedKinds: [ProviderKind] = [.claudeCode, .antigravity, .directAPI]
-                    ForEach(orderedKinds, id: \.self) { kind in
+                    ForEach([ProviderKind.claudeCode, .antigravity, .directAPI], id: \.self) { kind in
                         let health = appState.providerHealths.first(where: { $0.provider == kind })
-                        providerHealthCard(kind: kind, health: health)
+                        providerHealthRow(kind: kind, health: health, theme: theme)
                     }
                 }
             }
         }
     }
 
-    private func providerHealthCard(kind: ProviderKind, health: ProviderHealth?) -> some View {
+    private func providerHealthRow(kind: ProviderKind, health: ProviderHealth?, theme: ThemePalette) -> some View {
         let status = health?.status ?? .unavailable
-        let statusColor = OLNTheme.color(for: status)
+        let colors = theme.healthColors(for: status)
         let isSelected = appState.providerSelection.providerKind == kind
 
-        return HStack(alignment: .top, spacing: 12) {
+        return HStack(alignment: .top, spacing: 10) {
             Circle()
-                .fill(statusColor)
-                .frame(width: 10, height: 10)
-                .padding(.top, 4)
+                .fill(colors.dot)
+                .frame(width: 8, height: 8)
+                .padding(.top, 5)
 
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(OLNTheme.label(for: kind))
-                        .font(.system(size: 13, weight: .bold))
-                    PillBadge(text: OLNTheme.label(for: status), tint: statusColor)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    SoftBadge(text: OLNTheme.label(for: status), ink: colors.ink, background: colors.bg)
                     if isSelected {
-                        PillBadge(text: "Active", tint: OLNTheme.pinnedTierBlue, filled: true)
+                        SoftBadge(text: "Active", ink: theme.blueInk, background: theme.blueBg)
                     }
+                    Spacer()
                     if let version = health?.cliVersion, !version.isEmpty {
                         Text(version)
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    if let latency = health?.latencyMs, latency > 0 {
-                        Text("\(latency) ms")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(theme.inkTertiary)
                     }
                 }
 
-                if let binaryPath = health?.binaryPath {
-                    Text("Binary: \(binaryPath)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
                 if let account = health?.loggedInAccount {
-                    Text("Signed in: \(account)")
+                    Text("Signed in as \(account)")
                         .font(.system(size: 11))
-                        .foregroundStyle(OLNTheme.masteredEmerald)
+                        .foregroundStyle(theme.emeraldInk)
                 }
                 if let msg = health?.diagnosticMessage, !msg.isEmpty {
                     Text(msg)
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.inkSecondary)
                         .lineLimit(2)
                 }
             }
         }
-        .padding(10)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(OLNTheme.editorBackground)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(theme.cardMuted.opacity(0.6))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : OLNTheme.subtleBorder, lineWidth: isSelected ? 1.2 : 0.75)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: isSelected ? 1 : 0.75)
         )
     }
 
-    // MARK: - 2. BYOK Direct API Keys
+    // MARK: - Direct API Keys (macOS Keychain)
 
-    private var byokAPIKeySection: some View {
-        SurfaceCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Label("BYOK Direct HTTPS API Keys (macOS Keychain)", systemImage: "key.fill")
-                        .font(.system(size: 14, weight: .bold))
-                    Spacer()
-                    PillBadge(text: "Zero OAuth Scraping", systemImage: "lock.shield", tint: OLNTheme.modeAShieldGreen)
-                }
+    private func byokAPIKeySection(theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 16, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Direct API Keys")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
 
-                Text("Keys are stored exclusively in your macOS Keychain for DirectAPIAdapter. Open Learning Notes never reads or proxies vendor CLI OAuth tokens.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Stored securely in your macOS Keychain for direct HTTPS requests.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.inkSecondary)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Picker("API Provider", selection: $selectedAPIProvider) {
                         Text("Anthropic").tag(DirectAPIProvider.anthropic)
                         Text("OpenAI").tag(DirectAPIProvider.openAI)
-                        Text("Google Gemini").tag(DirectAPIProvider.gemini)
+                        Text("Gemini").tag(DirectAPIProvider.gemini)
                     }
                     .labelsHidden()
-                    .frame(width: 140)
+                    .frame(width: 120)
 
-                    SecureField("Paste your \(selectedAPIProvider.rawValue.capitalized) API key...", text: $apiKeyDraft)
+                    SecureField("Paste API key…", text: $apiKeyDraft)
                         .textFieldStyle(.roundedBorder)
 
-                    Button("Save Key") {
+                    Button("Save") {
                         let key = apiKeyDraft
                         Task {
                             if await appState.saveDirectAPIKey(provider: selectedAPIProvider, apiKey: key) {
@@ -223,76 +237,54 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(apiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     Button("Remove") {
                         Task { await appState.deleteDirectAPIKey(provider: selectedAPIProvider) }
                     }
                     .buttonStyle(.bordered)
-                    .tint(OLNTheme.fragileCoral)
+                    .controlSize(.small)
                 }
             }
         }
     }
 
-    // MARK: - 3. Vault, Two-DB Durability & Memory Lifecycle
+    // MARK: - Vault & Storage
 
-    private var vaultAndStorageSection: some View {
-        SurfaceCard(padding: 16) {
-            VStack(alignment: .leading, spacing: 14) {
-                Label("Vault, Two-Database Durability & 4-State RAM Lifecycle", systemImage: "externaldrive.fill.badge.checkmark")
-                    .font(.system(size: 14, weight: .bold))
+    private func vaultAndStorageSection(theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 16, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 13) {
+                Text("Vault & Storage")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
 
-                // Vault Location
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("VAULT DIRECTORY")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(.tertiary)
+                        Text("LOCATION")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.inkTertiary)
+                            .tracking(0.5)
                         Text(appState.vaultURL.path)
-                            .font(.system(size: 12, design: .monospaced))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(theme.inkPrimary)
                             .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                     }
                     Spacer()
-                    Button {
+                    Button("Reveal in Finder") {
                         NSWorkspace.shared.open(appState.vaultURL)
-                    } label: {
-                        Label("Reveal in Finder", systemImage: "folder")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
                 .padding(10)
-                .background(RoundedRectangle(cornerRadius: 8).fill(OLNTheme.editorBackground))
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.cardMuted.opacity(0.65))
+                )
 
-                // Two-DB Contract Explanation
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        PillBadge(text: "Canonical Durable", tint: OLNTheme.masteredEmerald)
-                        Text("state/knowledge.sqlite + notes/*.md")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        Text("Never wiped. Owns FSRS-6 logs, study items, W3C source anchors, curated graph edges, and append-only JSONL backups.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(OLNTheme.masteredEmerald.opacity(0.07)))
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        PillBadge(text: "Truly Disposable", tint: OLNTheme.pinnedTierBlue)
-                        Text(".cache/search-index.sqlite")
-                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                        Text("Derived FTS5 BM25 + ARM64 vDSP SIMD vectors & notebook centroids. Safe to wipe and rebuild deterministically anytime.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(OLNTheme.pinnedTierBlue.opacity(0.07)))
-                }
-
-                // Action Row: Rebuild Search Index + Export JSONL Backup + Enter Deep Idle
                 HStack(spacing: 10) {
                     Button {
                         isRebuildingIndex = true
@@ -308,6 +300,7 @@ struct SettingsView: View {
                         }
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isRebuildingIndex)
 
                     Button {
@@ -320,10 +313,11 @@ struct SettingsView: View {
                         if isExportingBackup {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("Export JSONL Backup", systemImage: "square.and.arrow.up")
+                            Label("Export Backup", systemImage: "square.and.arrow.up")
                         }
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .disabled(isExportingBackup)
 
                     Spacer()
@@ -332,27 +326,21 @@ struct SettingsView: View {
                         dismiss()
                         Task { await appState.enterDeepIdleMode(hideWindows: true) }
                     } label: {
-                        Label("Enter Deep Idle (≤ 80 MB)", systemImage: "moon.zzz.fill")
+                        Label("Low-Memory Idle", systemImage: "moon.zzz")
                     }
                     .buttonStyle(.bordered)
-                    .tint(OLNTheme.staleIndigo)
+                    .controlSize(.small)
                 }
 
-                // Live Diagnostic Results
                 if let rebuild = appState.lastRebuildReport {
-                    Text("Last Search Index Rebuild: \(rebuild.indexedChunkCount) chunks (\(rebuild.indexedSourceCount) sources, \(rebuild.indexedNoteCount) notes, \(rebuild.updatedConceptEmbeddings) concepts) in \(rebuild.durationMs) ms.")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(OLNTheme.masteredEmerald)
+                    Text("Rebuilt \(rebuild.indexedChunkCount) passages in \(rebuild.durationMs) ms.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.emeraldInk)
                 }
                 if let backup = appState.lastBackupResult {
-                    Text("Last JSONL Backup: +\(backup.appendedReviewEventCount) review event(s), +\(backup.appendedStudyItemCount) study item(s) -> \(backup.reviewEventsURL.deletingLastPathComponent().lastPathComponent)/")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(OLNTheme.pinnedTierBlue)
-                }
-                if let idle = appState.lastDeepIdleReport {
-                    Text("Last Deep Idle: reaped \(idle.reapedWarmWorkersBefore) worker(s), active workers \(idle.activeWarmWorkersAfter), embedder unloaded: \(idle.embedderUnloaded), SQLite shrunk: \(idle.databasesShrunk).")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(OLNTheme.staleIndigo)
+                    Text("Backup exported (+\(backup.appendedReviewEventCount) reviews, +\(backup.appendedStudyItemCount) cards).")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.blueInk)
                 }
             }
         }

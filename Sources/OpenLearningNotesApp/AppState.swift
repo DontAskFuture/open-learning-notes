@@ -14,7 +14,7 @@ struct QAConversationTurn: Identifiable, Sendable {
     let id: ULID
     let question: String
     let groundingMode: StrictGroundingMode
-    let providerKind: ProviderKind
+    let providerLabel: String
     let startedAt: Date
     var groundingRail: [CitationChip]
     var retrievalLatencyMs: Double?
@@ -32,41 +32,93 @@ struct QAConversationTurn: Identifiable, Sendable {
         id: ULID = .generate(),
         question: String,
         groundingMode: StrictGroundingMode,
-        providerKind: ProviderKind,
-        startedAt: Date = Date()
+        providerLabel: String,
+        startedAt: Date = Date(),
+        groundingRail: [CitationChip] = [],
+        retrievalLatencyMs: Double? = nil,
+        answerText: String = "",
+        verifiedChips: [CitationChip] = [],
+        isBeyondSources: Bool? = nil,
+        warnings: [String] = [],
+        durationMs: Int? = nil,
+        isStreaming: Bool = true
     ) {
         self.id = id
         self.question = question
         self.groundingMode = groundingMode
-        self.providerKind = providerKind
+        self.providerLabel = providerLabel
         self.startedAt = startedAt
-        self.groundingRail = []
-        self.retrievalLatencyMs = nil
+        self.groundingRail = groundingRail
+        self.retrievalLatencyMs = retrievalLatencyMs
         self.thinkingText = ""
-        self.answerText = ""
-        self.verifiedChips = []
-        self.isBeyondSources = (groundingMode == .augmented)
-        self.warnings = []
+        self.answerText = answerText
+        self.verifiedChips = verifiedChips
+        self.isBeyondSources = isBeyondSources ?? (groundingMode == .augmented)
+        self.warnings = warnings
         self.errorMessage = nil
         self.usage = nil
-        self.durationMs = nil
-        self.isStreaming = true
+        self.durationMs = durationMs
+        self.isStreaming = isStreaming
     }
 }
 
 enum GraphViewMode: String, CaseIterable, Identifiable {
     case prerequisiteDAG = "Prerequisite DAG"
-    case egoView = "2-Hop Ego View"
+    case egoView = "2-Hop Focus"
 
     var id: String { rawValue }
 }
 
 enum StudyHubTab: String, CaseIterable, Identifiable {
-    case dailyReview = "Daily Review"
-    case stagingQueue = "Card Staging"
-    case masteryDashboard = "Mastery Dashboard"
+    case dailyReview = "Review"
+    case stagingQueue = "Staging"
+    case masteryDashboard = "Progress"
 
     var id: String { rawValue }
+}
+
+// MARK: - Modal Edit Targets
+
+enum ProjectSheetMode: Identifiable, Equatable {
+    case create
+    case edit(Project)
+
+    var id: String {
+        switch self {
+        case .create: return "create"
+        case .edit(let project): return project.id.canonicalString
+        }
+    }
+}
+
+enum RenameTarget: Identifiable, Equatable {
+    case project(Project)
+    case notebook(Notebook)
+    case conversation(Conversation)
+
+    var id: String {
+        switch self {
+        case .project(let p): return "project-\(p.id.canonicalString)"
+        case .notebook(let n): return "notebook-\(n.id.canonicalString)"
+        case .conversation(let c): return "conv-\(c.id.canonicalString)"
+        }
+    }
+
+    var sheetTitle: String {
+        switch self {
+        case .project: return "Rename Project"
+        case .notebook: return "Rename Notebook"
+        case .conversation: return "Rename Conversation"
+        }
+    }
+
+    var initialName: String {
+        switch self {
+        case .project(let p): return p.name
+        case .notebook(let n): return n.title
+        case .conversation(let c): return c.title
+        }
+    }
 }
 
 // MARK: - Main Application State (`@MainActor @Observable`)
@@ -74,6 +126,20 @@ enum StudyHubTab: String, CaseIterable, Identifiable {
 @MainActor
 @Observable
 final class AppState {
+    static let appearanceDefaultsKey = "oln.appearanceMode"
+
+    // MARK: Theme & Appearance
+
+    var appearanceMode: AppearanceMode {
+        didSet {
+            if !isThemeOverriddenByCLI {
+                UserDefaults.standard.set(appearanceMode.rawValue, forKey: Self.appearanceDefaultsKey)
+            }
+            applyAppKitAppearance()
+        }
+    }
+    private var isThemeOverriddenByCLI: Bool = false
+
     // MARK: Core Engine & Lifecycle
 
     private(set) var engine: OpenLearningCoreEngine?
@@ -88,11 +154,15 @@ final class AppState {
     // MARK: Navigation & Modals
 
     var selectedSection: WorkspaceSection = .qa
+    var selectedSourcesTab: SourcesHubTab = .library
     var selectedStudyTab: StudyHubTab = .dailyReview
     var showCommandPalette: Bool = false
     var showSettingsSheet: Bool = false
     var showNewNotebookSheet: Bool = false
+    var newNotebookPreferredProjectID: ULID?
     var showPinSourceSheet: Bool = false
+    var presentedProjectSheet: ProjectSheetMode?
+    var activeRenameTarget: RenameTarget?
     var presentedCitationSheet: IdentifiableCitation?
 
     // MARK: Toast Feedback
@@ -101,8 +171,10 @@ final class AppState {
     var toastStyle: ToastBanner.Style = .info
     private var toastDismissTask: Task<Void, Never>?
 
-    // MARK: Notebooks & Corpus
+    // MARK: Projects, Notebooks & Corpus
 
+    var projects: [Project] = []
+    var expandedProjectIDs: Set<ULID> = []
     var notebooks: [NotebookDTO] = []
     var notebookEntities: [Notebook] = []
     var selectedNotebookID: ULID?
@@ -131,8 +203,12 @@ final class AppState {
         directAPIProvider: .anthropic
     )
 
-    // MARK: Grounded Q&A Studio
+    // MARK: Persistent Conversations & Grounded Q&A
 
+    var conversations: [Conversation] = []
+    var selectedConversationID: ULID?
+    var isDraftingNewChat: Bool = false
+    var showConversationsRail: Bool = true
     var qaTurns: [QAConversationTurn] = []
     var qaDraftQuestion: String = ""
     var qaGroundingMode: StrictGroundingMode = .allSources
@@ -210,6 +286,32 @@ final class AppState {
         return notebooks.first(where: { $0.id == id })
     }
 
+    var activeProject: Project? {
+        guard let projectID = activeNotebook?.projectID else { return nil }
+        return projects.first(where: { $0.id == projectID })
+    }
+
+    var activeConversation: Conversation? {
+        guard let id = selectedConversationID else { return nil }
+        return conversations.first(where: { $0.id == id })
+    }
+
+    var pinnedConversations: [Conversation] {
+        conversations.filter(\.isPinned)
+    }
+
+    var recentConversations: [Conversation] {
+        conversations.filter { !$0.isPinned }
+    }
+
+    var unassignedNotebooks: [NotebookDTO] {
+        notebooks.filter { $0.projectID == nil }
+    }
+
+    func notebooks(inProject projectID: ULID) -> [NotebookDTO] {
+        notebooks.filter { $0.projectID == projectID }
+    }
+
     var totalDueCards: Int {
         dailyQueue.count
     }
@@ -220,6 +322,10 @@ final class AppState {
 
     var pendingTriageCount: Int {
         triageCandidates.count
+    }
+
+    var totalSourcesAttentionCount: Int {
+        pendingTriageCount + totalStaleCount
     }
 
     var selectedSourcesCount: Int {
@@ -237,17 +343,17 @@ final class AppState {
 
     var menuBarStatusLine: String {
         if isDeepIdle {
-            return "Deep Idle (≤ 80 MB)"
+            return "Deep Idle"
         }
         var parts: [String] = []
         if totalDueCards > 0 {
             parts.append("\(totalDueCards) due")
         }
         if totalStaleCount > 0 {
-            parts.append("\(totalStaleCount) stale")
+            parts.append("\(totalStaleCount) updates")
         }
         if pendingTriageCount > 0 {
-            parts.append("\(pendingTriageCount) triage")
+            parts.append("\(pendingTriageCount) inbox")
         }
         return parts.isEmpty ? "Ready" : parts.joined(separator: " · ")
     }
@@ -255,6 +361,8 @@ final class AppState {
     // MARK: Init
 
     init(vaultURL: URL? = nil) {
+        let savedRaw = UserDefaults.standard.string(forKey: Self.appearanceDefaultsKey)
+        self.appearanceMode = savedRaw.flatMap(AppearanceMode.init(rawValue:)) ?? .system
         self.vaultURL = vaultURL ?? Self.resolveLaunchVaultURL()
         applyCLILaunchArguments()
     }
@@ -276,22 +384,42 @@ final class AppState {
 
     private func applyCLILaunchArguments() {
         let args = ProcessInfo.processInfo.arguments
+
+        if let themeIdx = args.firstIndex(of: "--theme"), themeIdx + 1 < args.count,
+           let mode = AppearanceMode.fromCLIArgument(args[themeIdx + 1]) {
+            isThemeOverriddenByCLI = true
+            appearanceMode = mode
+        }
+
         if let idx = args.firstIndex(of: "--screenshot-tab"), idx + 1 < args.count {
             let tabArg = args[idx + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if tabArg == "settings" {
+            switch tabArg {
+            case "settings":
                 showSettingsSheet = true
-            } else if tabArg == "palette" || tabArg == "search" {
+            case "palette", "search":
                 showCommandPalette = true
-            } else if tabArg == "staging" {
+            case "triage", "crawl", "inbox":
+                selectedSection = .sources
+                selectedSourcesTab = .inbox
+            case "diffs", "diff", "stale", "updates":
+                selectedSection = .sources
+                selectedSourcesTab = .updates
+            case "sources", "source", "ping", "reader", "library":
+                selectedSection = .sources
+                selectedSourcesTab = .library
+            case "staging":
                 selectedSection = .study
                 selectedStudyTab = .stagingQueue
-            } else if tabArg == "dashboard" {
+            case "dashboard", "progress":
                 selectedSection = .study
                 selectedStudyTab = .masteryDashboard
-            } else if let section = WorkspaceSection.fromCLIArgument(tabArg) {
-                selectedSection = section
+            default:
+                if let section = WorkspaceSection.fromCLIArgument(tabArg) {
+                    selectedSection = section
+                }
             }
         }
+
         if let outIdx = args.firstIndex(of: "--screenshot-out"), outIdx + 1 < args.count {
             let expanded = (args[outIdx + 1] as NSString).expandingTildeInPath
             screenshotOutputURL = URL(fileURLWithPath: expanded)
@@ -302,9 +430,23 @@ final class AppState {
         }
     }
 
+    func applyAppKitAppearance() {
+        let target = appearanceMode.nsAppearance
+        NSApp?.appearance = target
+        for window in NSApp?.windows ?? [] {
+            window.appearance = target
+        }
+    }
+
+    func openSourcesTab(_ tab: SourcesHubTab) {
+        selectedSection = .sources
+        selectedSourcesTab = tab
+    }
+
     // MARK: Boot & Shutdown
 
     func bootIfNeeded() async {
+        applyAppKitAppearance()
         guard engine == nil else { return }
         await boot(vaultURL: vaultURL)
     }
@@ -313,6 +455,7 @@ final class AppState {
         isBooting = true
         bootError = nil
         vaultURL = targetURL
+        applyAppKitAppearance()
 
         do {
             let opened = try OpenLearningCoreEngine.open(vaultURL: targetURL)
@@ -340,6 +483,7 @@ final class AppState {
             let args = ProcessInfo.processInfo.arguments
             let hasDemoQuestion: Bool
             if let qIdx = args.firstIndex(of: "--demo-question"), qIdx + 1 < args.count {
+                startNewChat()
                 qaDraftQuestion = args[qIdx + 1]
                 submitQuestion()
                 hasDemoQuestion = true
@@ -361,7 +505,8 @@ final class AppState {
     }
 
     private func runAutomatedScreenshotAndExit(outputURL: URL, waitForQA: Bool) async {
-        // When --demo-question is active, wait for streaming Q&A to complete (capped at 8.0s max)
+        applyAppKitAppearance()
+
         if waitForQA {
             let deadline = Date().addingTimeInterval(8.0)
             while isStreamingQA && Date() < deadline {
@@ -369,9 +514,9 @@ final class AppState {
             }
         }
 
-        // Wait for settle delay so NavigationSplitView, Canvas, and TextKit 2 finish rendering
         let delayMs = max(100, Int((screenshotDelaySeconds * 1000.0).rounded()))
         try? await Task.sleep(for: .milliseconds(delayMs))
+        applyAppKitAppearance()
 
         do {
             try WindowSnapshotter.captureMainWindow(to: outputURL)
@@ -381,7 +526,14 @@ final class AppState {
         }
 
         await shutdownEngine()
+        // Dismiss any open modal sheet (Settings / Command Palette) so automated screenshot exits cleanly
+        for window in NSApp.windows {
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+        }
         NSApp.terminate(nil)
+        Darwin.exit(0)
     }
 
     func shutdownEngine() async {
@@ -395,7 +547,7 @@ final class AppState {
 
     // MARK: Toast Notifications
 
-    func showToast(_ message: String, style: ToastBanner.Style = .info, durationSeconds: Double = 3.8) {
+    func showToast(_ message: String, style: ToastBanner.Style = .info, durationSeconds: Double = 3.6) {
         toastDismissTask?.cancel()
         toastMessage = message
         toastStyle = style
@@ -411,12 +563,275 @@ final class AppState {
         toastMessage = nil
     }
 
+    // MARK: Projects CRUD
+
+    func toggleProjectExpanded(_ projectID: ULID) {
+        if expandedProjectIDs.contains(projectID) {
+            expandedProjectIDs.remove(projectID)
+        } else {
+            expandedProjectIDs.insert(projectID)
+        }
+    }
+
+    func createProject(name: String, summary: String, iconName: String, accentColorHex: String) async {
+        guard let engine else { return }
+        do {
+            let created = try await engine.createProject(
+                name: name,
+                summary: summary,
+                iconName: iconName,
+                accentColorHex: accentColorHex
+            )
+            projects = try await engine.listProjects(includeArchived: false)
+            expandedProjectIDs.insert(created.id)
+            showToast("Created project \"\(created.name)\"", style: .success)
+        } catch {
+            showToast("Could not create project: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func updateProject(_ project: Project) async {
+        guard let engine else { return }
+        do {
+            let saved = try await engine.updateProject(project)
+            projects = try await engine.listProjects(includeArchived: false)
+            showToast("Updated project \"\(saved.name)\"", style: .success)
+        } catch {
+            showToast("Could not update project: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func archiveProject(_ project: Project) async {
+        var archived = project
+        archived.isArchived = true
+        await updateProject(archived)
+    }
+
+    func deleteProject(_ project: Project) async {
+        guard let engine else { return }
+        do {
+            try await engine.deleteProject(id: project.id)
+            expandedProjectIDs.remove(project.id)
+            try await reloadNotebooksAndWorkspace(preferredNotebookID: selectedNotebookID)
+            showToast("Deleted project \"\(project.name)\" (notebooks preserved)", style: .info)
+        } catch {
+            showToast("Could not delete project: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func moveNotebook(_ notebookID: ULID, toProjectID projectID: ULID?) async {
+        guard let engine else { return }
+        do {
+            let moved = try await engine.moveNotebook(notebookID: notebookID, toProjectID: projectID)
+            if let projectID {
+                expandedProjectIDs.insert(projectID)
+            }
+            notebooks = try await engine.listNotebooks()
+            notebookEntities = try await engine.listNotebookEntities()
+            let destName = projectID.flatMap { id in projects.first(where: { $0.id == id })?.name } ?? "Unassigned"
+            showToast("Moved \"\(moved.title)\" to \(destName)", style: .success)
+        } catch {
+            showToast("Could not move notebook: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func renameNotebook(_ notebook: Notebook, to newTitle: String) async {
+        guard let engine else { return }
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            var updated = notebook
+            updated.title = trimmed
+            _ = try await engine.updateNotebook(updated)
+            notebooks = try await engine.listNotebooks()
+            notebookEntities = try await engine.listNotebookEntities()
+            showToast("Renamed notebook to \"\(trimmed)\"", style: .success)
+        } catch {
+            showToast("Could not rename notebook: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func deleteNotebook(_ notebookID: ULID) async {
+        guard let engine else { return }
+        guard notebookEntities.count > 1 else {
+            showToast("At least one notebook must remain in the vault.", style: .warning)
+            return
+        }
+        do {
+            let name = notebookEntities.first(where: { $0.id == notebookID })?.title ?? "Notebook"
+            try await engine.deleteNotebook(id: notebookID)
+            let fallback = notebookEntities.first(where: { $0.id != notebookID })?.id
+            try await reloadNotebooksAndWorkspace(preferredNotebookID: selectedNotebookID == notebookID ? fallback : selectedNotebookID)
+            showToast("Deleted \"\(name)\"", style: .info)
+        } catch {
+            showToast("Could not delete notebook: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func applyRename(target: RenameTarget, newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        switch target {
+        case .project(var project):
+            project.name = trimmed
+            await updateProject(project)
+        case .notebook(let notebook):
+            await renameNotebook(notebook, to: trimmed)
+        case .conversation(let conversation):
+            await renameConversation(conversation.id, to: trimmed)
+        }
+    }
+
+    // MARK: Persistent Conversations CRUD
+
+    func startNewChat() {
+        activeQATask?.cancel()
+        isStreamingQA = false
+        isDraftingNewChat = true
+        selectedConversationID = nil
+        qaTurns = []
+        qaSessionID = nil
+        activeCitationInspector = nil
+    }
+
+    func selectConversation(_ conversationID: ULID) async {
+        guard let engine else { return }
+        activeQATask?.cancel()
+        isStreamingQA = false
+        isDraftingNewChat = false
+        selectedConversationID = conversationID
+        activeCitationInspector = nil
+
+        if let conv = conversations.first(where: { $0.id == conversationID }) {
+            qaSessionID = conv.providerSessionID
+        }
+
+        do {
+            let messages = try await engine.loadConversationMessages(conversationID: conversationID)
+            self.qaTurns = Self.buildQATurns(from: messages)
+        } catch {
+            self.qaTurns = []
+            showToast("Could not load conversation: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func renameConversation(_ conversationID: ULID, to title: String) async {
+        guard let engine, let notebookID = selectedNotebookID else { return }
+        do {
+            _ = try await engine.renameConversation(conversationID: conversationID, title: title)
+            conversations = try await engine.listConversations(notebookID: notebookID)
+        } catch {
+            showToast("Could not rename conversation: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func togglePinConversation(_ conversation: Conversation) async {
+        guard let engine, let notebookID = selectedNotebookID else { return }
+        do {
+            _ = try await engine.setConversationPinned(
+                conversationID: conversation.id,
+                isPinned: !conversation.isPinned
+            )
+            conversations = try await engine.listConversations(notebookID: notebookID)
+        } catch {
+            showToast("Could not update pin state: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func deleteConversation(_ conversationID: ULID) async {
+        guard let engine, let notebookID = selectedNotebookID else { return }
+        do {
+            try await engine.deleteConversation(conversationID: conversationID)
+            conversations = try await engine.listConversations(notebookID: notebookID)
+            if selectedConversationID == conversationID {
+                if let next = conversations.first {
+                    await selectConversation(next.id)
+                } else {
+                    startNewChat()
+                }
+            }
+        } catch {
+            showToast("Could not delete conversation: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    private static func buildQATurns(from messages: [ConversationMessage]) -> [QAConversationTurn] {
+        var turns: [QAConversationTurn] = []
+        var pendingUser: ConversationMessage?
+
+        for message in messages {
+            switch message.role {
+            case .user:
+                if let orphan = pendingUser {
+                    turns.append(
+                        QAConversationTurn(
+                            id: orphan.id,
+                            question: orphan.contentMarkdown,
+                            groundingMode: orphan.groundingMode,
+                            providerLabel: "",
+                            startedAt: orphan.createdAt,
+                            isStreaming: false
+                        )
+                    )
+                }
+                pendingUser = message
+
+            case .assistant:
+                let question = pendingUser?.contentMarkdown ?? "Question"
+                let startedAt = pendingUser?.createdAt ?? message.createdAt
+                let turnID = pendingUser?.id ?? message.id
+                let warnings = message.warningMessage
+                    .map { $0.components(separatedBy: "\n").filter { !$0.isEmpty } } ?? []
+
+                turns.append(
+                    QAConversationTurn(
+                        id: turnID,
+                        question: question,
+                        groundingMode: message.groundingMode,
+                        providerLabel: message.providerLabel,
+                        startedAt: startedAt,
+                        groundingRail: message.retrievedChips,
+                        retrievalLatencyMs: message.railLatencyMs.map(Double.init),
+                        answerText: message.contentMarkdown,
+                        verifiedChips: message.verifiedCitations,
+                        isBeyondSources: message.groundingMode == .augmented,
+                        warnings: warnings,
+                        durationMs: message.totalLatencyMs,
+                        isStreaming: false
+                    )
+                )
+                pendingUser = nil
+            }
+        }
+
+        if let trailing = pendingUser {
+            turns.append(
+                QAConversationTurn(
+                    id: trailing.id,
+                    question: trailing.contentMarkdown,
+                    groundingMode: trailing.groundingMode,
+                    providerLabel: "",
+                    startedAt: trailing.createdAt,
+                    isStreaming: false
+                )
+            )
+        }
+
+        return turns
+    }
+
     // MARK: Workspace Loading & Refresh
 
     func reloadNotebooksAndWorkspace(preferredNotebookID: ULID?) async throws {
         guard let engine else { return }
+        let loadedProjects = try await engine.listProjects(includeArchived: false)
         let dtos = try await engine.listNotebooks()
         let entities = try await engine.listNotebookEntities()
+
+        self.projects = loadedProjects
+        if expandedProjectIDs.isEmpty {
+            expandedProjectIDs = Set(loadedProjects.map(\.id))
+        }
         self.notebooks = dtos
         self.notebookEntities = entities
 
@@ -433,6 +848,9 @@ final class AppState {
         if let notebook = entities.first(where: { $0.id == resolvedID }) {
             self.qaGroundingMode = notebook.strictGroundingMode
             self.qaIncludeNotes = notebook.includeUserNotesInRAG
+            if let pid = notebook.projectID {
+                expandedProjectIDs.insert(pid)
+            }
         }
 
         await reloadActiveNotebookData()
@@ -440,7 +858,12 @@ final class AppState {
 
     func selectNotebook(_ notebookID: ULID) async {
         guard selectedNotebookID != notebookID else { return }
+        activeQATask?.cancel()
+        isStreamingQA = false
         selectedNotebookID = notebookID
+        isDraftingNewChat = false
+        selectedConversationID = nil
+        qaSessionID = nil
         qaTurns = []
         activeCitationInspector = nil
         selectedSourceID = nil
@@ -457,6 +880,9 @@ final class AppState {
         if let nb = notebookEntities.first(where: { $0.id == notebookID }) {
             qaGroundingMode = nb.strictGroundingMode
             qaIncludeNotes = nb.includeUserNotesInRAG
+            if let pid = nb.projectID {
+                expandedProjectIDs.insert(pid)
+            }
         }
         await reloadActiveNotebookData()
     }
@@ -465,8 +891,10 @@ final class AppState {
         guard let engine, let notebookID = selectedNotebookID else { return }
 
         do {
+            async let projectsTask = engine.listProjects(includeArchived: false)
             async let nbDTOsTask = engine.listNotebooks()
             async let nbEntitiesTask = engine.listNotebookEntities()
+            async let conversationsTask = engine.listConversations(notebookID: notebookID)
             async let sourcesTask = engine.listSources(notebookID: notebookID)
             async let sourceEntitiesTask = engine.listSourceEntities(notebookID: notebookID)
             async let notesTask = engine.listNotes(notebookID: notebookID)
@@ -480,8 +908,10 @@ final class AppState {
             async let staleCardsTask = engine.listStaleArtifacts(notebookID: notebookID)
             async let staleNotesTask = engine.listStaleNotes(notebookID: notebookID)
 
+            self.projects = try await projectsTask
             self.notebooks = try await nbDTOsTask
             self.notebookEntities = try await nbEntitiesTask
+            self.conversations = try await conversationsTask
             self.sources = try await sourcesTask
             self.sourceEntities = try await sourceEntitiesTask
             self.notes = try await notesTask
@@ -495,11 +925,30 @@ final class AppState {
             self.staleArtifacts = try await staleCardsTask
             self.staleNotes = try await staleNotesTask
 
-            // Ensure a source is selected in Sources & Reader
+            // Hydrate persisted conversation on boot / notebook switch unless user is drafting a brand new chat
+            if !isStreamingQA && !isDraftingNewChat {
+                if let currentConvID = selectedConversationID,
+                   conversations.contains(where: { $0.id == currentConvID }) {
+                    if qaTurns.isEmpty {
+                        await selectConversation(currentConvID)
+                    }
+                } else if let firstConv = conversations.first {
+                    await selectConversation(firstConv.id)
+                } else {
+                    selectedConversationID = nil
+                    qaTurns = []
+                }
+            }
+
+            // Ensure a source is selected in Sources Library
             if let currentSourceID = selectedSourceID, sources.contains(where: { $0.id == currentSourceID }) {
                 await loadSourceReader(sourceID: currentSourceID)
             } else if let firstSource = sources.first {
                 await loadSourceReader(sourceID: firstSource.id)
+            } else {
+                selectedSourceID = nil
+                selectedSourceMarkdown = ""
+                selectedSourcePDFData = nil
             }
 
             // Ensure a note is selected in Notes workspace
@@ -511,6 +960,11 @@ final class AppState {
                 }
             } else if let firstNote = notes.first {
                 await selectNote(firstNote.id)
+            } else {
+                selectedNoteID = nil
+                activeNoteDocument = nil
+                activeNoteBodyDraft = ""
+                activeNoteBacklinks = []
             }
 
             await reloadGraphLayout()
@@ -523,6 +977,7 @@ final class AppState {
 
     func createNotebook(
         title: String,
+        projectID: ULID?,
         targetRetention: Double,
         dailyNewLimit: Int,
         groundingMode: StrictGroundingMode
@@ -532,11 +987,18 @@ final class AppState {
             let created = try await engine.createNotebook(
                 CreateNotebookRequestDTO(
                     title: title,
+                    projectID: projectID,
                     defaultTargetRetention: targetRetention,
                     dailyNewCardLimit: dailyNewLimit,
                     strictGroundingMode: groundingMode
                 )
             )
+            if let projectID {
+                expandedProjectIDs.insert(projectID)
+            }
+            isDraftingNewChat = false
+            selectedConversationID = nil
+            qaTurns = []
             try await reloadNotebooksAndWorkspace(preferredNotebookID: created.id)
             showToast("Created notebook \"\(created.title)\"", style: .success)
         } catch {
@@ -576,7 +1038,7 @@ final class AppState {
                 self.dailyQueue = try await engine.fetchScheduledDailyQueue(notebookID: nbID, limit: 100)
             }
         } catch {
-            showToast("Failed to update notebook settings: \(error.localizedDescription)", style: .error)
+            showToast("Failed to update settings: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -614,7 +1076,7 @@ final class AppState {
         } catch {
             selectedSourceMarkdown = ""
             selectedSourcePDFData = nil
-            showToast("Could not load source snapshot: \(error.localizedDescription)", style: .error)
+            showToast("Could not load source: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -628,7 +1090,7 @@ final class AppState {
         guard let engine, let notebookID = selectedNotebookID else { return false }
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed), url.scheme != nil else {
-            showToast("Please enter a valid http(s):// or file:// URL.", style: .warning)
+            showToast("Enter a valid http(s):// or file:// URL.", style: .warning)
             return false
         }
         do {
@@ -642,7 +1104,7 @@ final class AppState {
             )
             await reloadActiveNotebookData()
             await loadSourceReader(sourceID: source.id)
-            showToast("Pinned \"\(source.title)\" (\(OLNTheme.label(for: source.sourceType)))", style: .success)
+            showToast("Pinned \"\(source.title)\"", style: .success)
             return true
         } catch {
             showToast("Pin failed: \(error.localizedDescription)", style: .error)
@@ -667,10 +1129,10 @@ final class AppState {
             )
             await reloadActiveNotebookData()
             await loadSourceReader(sourceID: source.id)
-            showToast("Pinned local file \"\(source.title)\"", style: .success)
+            showToast("Added \"\(source.title)\"", style: .success)
             return true
         } catch {
-            showToast("Local import failed: \(error.localizedDescription)", style: .error)
+            showToast("Import failed: \(error.localizedDescription)", style: .error)
             return false
         }
     }
@@ -692,7 +1154,7 @@ final class AppState {
         do {
             let source = try await engine.pinMarkdownSource(
                 notebookID: notebookID,
-                title: title.isEmpty ? "Pinned Markdown Note" : title,
+                title: title.isEmpty ? "Pinned Note" : title,
                 markdown: trimmedMD,
                 canonicalURL: canonicalURL?.isEmpty == true ? nil : canonicalURL,
                 sourceType: .localMarkdown,
@@ -702,7 +1164,7 @@ final class AppState {
             )
             await reloadActiveNotebookData()
             await loadSourceReader(sourceID: source.id)
-            showToast("Pinned \"\(source.title)\" and indexed chunks", style: .success)
+            showToast("Pinned \"\(source.title)\"", style: .success)
             return true
         } catch {
             showToast("Could not pin Markdown: \(error.localizedDescription)", style: .error)
@@ -729,7 +1191,7 @@ final class AppState {
     func pingAllSources() async {
         guard let engine else { return }
         guard !sources.isEmpty else {
-            showToast("No sources in this notebook to ping.", style: .info)
+            showToast("No sources in this notebook to check.", style: .info)
             return
         }
         isPingingSources = true
@@ -750,18 +1212,16 @@ final class AppState {
         }
         await reloadActiveNotebookData()
         if changedCount > 0 {
-            showToast("Pinged \(checkedCount) docs: \(changedCount) updated, \(staleCount) stale anchor(s) flagged.", style: .warning)
+            showToast("Checked \(checkedCount) sources: \(changedCount) updated, \(staleCount) needing review.", style: .warning)
         } else {
-            showToast("Pinged \(checkedCount) docs — all up to date (0 LLM calls).", style: .success)
+            showToast("Checked \(checkedCount) sources — all up to date.", style: .success)
         }
     }
 
-    /// Runs `simulateDocUpdateForDemo` on the selected (or first) source so users can watch live
-    /// per-heading SHA-256 diffing + W3C 3-tier fuzzy re-anchoring flag stale cards/notes in real time.
     func simulateUpstreamDocEdit(sourceID: ULID? = nil) async {
         guard let engine else { return }
         guard let targetID = sourceID ?? selectedSourceID ?? sources.first?.id else {
-            showToast("Pin a source first to simulate an upstream update.", style: .warning)
+            showToast("Add a source first to simulate an upstream update.", style: .warning)
             return
         }
 
@@ -779,9 +1239,9 @@ final class AppState {
             let mutated = report.response.mutatedHeadingCount
             let stale = report.response.staleAnchorCount
             showToast(
-                "Simulated upstream doc edit: \(mutated) heading(s) mutated, \(stale) W3C anchor(s) flagged for review.",
+                "Simulated upstream edit: \(mutated) section(s) changed, \(stale) citation(s) flagged.",
                 style: stale > 0 ? .warning : .info,
-                durationSeconds: 5.5
+                durationSeconds: 4.8
             )
         } catch {
             showToast("Simulation failed: \(error.localizedDescription)", style: .error)
@@ -789,7 +1249,6 @@ final class AppState {
     }
 
     private static func makeSimulatedUpstreamRevision(from markdown: String) -> String {
-        // Mutate a concrete cited paragraph cleanly so W3C fuzzy re-anchoring triggers `< 0.85` staleness
         if markdown.contains("Every await keyword marks a potential suspension point") {
             return markdown.replacingOccurrences(
                 of: "Every await keyword marks a potential suspension point where the task yields its thread back to Swift's cooperative thread pool without blocking an OS thread.",
@@ -812,7 +1271,7 @@ final class AppState {
         return markdown + "\n\n## Upstream Revision Notice (\(timestamp))\n\nBreaking specification update: default concurrency behavior and memory safety invariants changed in this release."
     }
 
-    // MARK: Grounded Q&A & Citations
+    // MARK: Grounded Q&A & Citations (Persisted in SQLite)
 
     func submitQuestion(_ explicitQuestion: String? = nil) {
         let prompt = (explicitQuestion ?? qaDraftQuestion).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -822,6 +1281,7 @@ final class AppState {
             qaDraftQuestion = ""
         }
         activeQATask?.cancel()
+        isDraftingNewChat = false
 
         let provider = providerSelection.providerKind
         let effort = providerSelection.effort
@@ -830,7 +1290,7 @@ final class AppState {
         let turn = QAConversationTurn(
             question: prompt,
             groundingMode: mode,
-            providerKind: provider
+            providerLabel: OLNTheme.shortLabel(for: provider)
         )
         qaTurns.append(turn)
         let turnID = turn.id
@@ -839,6 +1299,27 @@ final class AppState {
         activeQATask = Task { @MainActor [weak self] in
             guard let self else { return }
             let startClock = ContinuousClock.now
+
+            // Ensure a durable persisted Conversation exists before streaming
+            let conversationID: ULID?
+            if let existingID = self.selectedConversationID {
+                conversationID = existingID
+            } else {
+                do {
+                    let created = try await engine.createConversation(
+                        notebookID: notebookID,
+                        title: "New Conversation",
+                        groundingMode: mode,
+                        selectedSourceIDs: nil
+                    )
+                    self.selectedConversationID = created.id
+                    self.conversations = (try? await engine.listConversations(notebookID: notebookID)) ?? self.conversations
+                    conversationID = created.id
+                } catch {
+                    conversationID = nil
+                }
+            }
+
             let stream = engine.askGroundedQuestion(
                 notebookID: notebookID,
                 question: prompt,
@@ -848,20 +1329,35 @@ final class AppState {
                 groundingMode: mode,
                 includeNotes: includeNotes,
                 selectedSourceIDs: nil,
-                sessionID: self.qaSessionID
+                sessionID: self.qaSessionID,
+                conversationID: conversationID
             )
 
+            var refreshedAutoTitle = false
             do {
                 for try await event in stream {
                     guard !Task.isCancelled else { break }
                     self.applyQAEvent(event, toTurnID: turnID, startedAt: startClock)
+                    if !refreshedAutoTitle {
+                        refreshedAutoTitle = true
+                        self.conversations = (try? await engine.listConversations(notebookID: notebookID)) ?? self.conversations
+                    }
                 }
             } catch is CancellationError {
                 self.finishQATurn(turnID: turnID, error: nil)
             } catch {
                 self.finishQATurn(turnID: turnID, error: error.localizedDescription)
             }
+
             self.isStreamingQA = false
+            // Refresh conversation list & session ID so title, preview, and counts reflect SQLite immediately
+            if let updatedList = try? await engine.listConversations(notebookID: notebookID) {
+                self.conversations = updatedList
+                if let convID = conversationID,
+                   let refreshed = updatedList.first(where: { $0.id == convID }) {
+                    self.qaSessionID = refreshed.providerSessionID
+                }
+            }
         }
     }
 
@@ -886,7 +1382,6 @@ final class AppState {
             let elapsed = ContinuousClock.now - startedAt
             let ms = Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15
             qaTurns[idx].retrievalLatencyMs = max(0.1, ms)
-            // Pre-open first citation metadata cache transparently without shifting focus
         case .thinkingDelta(let delta):
             qaTurns[idx].thinkingText += delta
         case .textDelta(let delta):
@@ -917,20 +1412,39 @@ final class AppState {
         qaTurns[idx].isStreaming = false
     }
 
+    /// Resolves a `CitationChip` directly via `engine.resolveCitation(chip:)` so saved citations
+    /// remain clickable across restarts even before a fresh retrieval run.
+    func inspectCitation(chip: CitationChip, openInSheet: Bool = false) async {
+        guard let engine else { return }
+        do {
+            let resolved = try await engine.resolveCitation(chip: chip)
+            presentResolvedCitation(resolved, openInSheet: openInSheet)
+        } catch {
+            await inspectCitation(chunkID: chip.chunkID, openInSheet: openInSheet)
+        }
+    }
+
     func inspectCitation(chunkID: ULID, openInSheet: Bool = false) async {
         guard let engine else { return }
         do {
             let resolved = try await engine.resolveCitation(chunkID: chunkID)
-            if openInSheet {
-                presentedCitationSheet = IdentifiableCitation(citation: resolved)
-            } else if selectedSection == .qa {
-                activeCitationInspector = resolved
-            } else {
-                selectedSection = .sources
-                await loadSourceReader(sourceID: resolved.sourceID, highlight: resolved)
-            }
+            presentResolvedCitation(resolved, openInSheet: openInSheet)
         } catch {
             showToast("Could not resolve citation: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    private func presentResolvedCitation(_ resolved: ResolvedCitation, openInSheet: Bool) {
+        if openInSheet {
+            presentedCitationSheet = IdentifiableCitation(citation: resolved)
+        } else if selectedSection == .qa {
+            withAnimation(.easeOut(duration: 0.18)) {
+                activeCitationInspector = resolved
+            }
+        } else {
+            selectedSection = .sources
+            selectedSourcesTab = .library
+            Task { await loadSourceReader(sourceID: resolved.sourceID, highlight: resolved) }
         }
     }
 
@@ -942,16 +1456,18 @@ final class AppState {
                 presentedCitationSheet = IdentifiableCitation(citation: resolved)
             } else {
                 selectedSection = .sources
+                selectedSourcesTab = .library
                 await loadSourceReader(sourceID: resolved.sourceID, highlight: resolved)
             }
         } catch {
-            showToast("Could not resolve source anchor: \(error.localizedDescription)", style: .error)
+            showToast("Could not resolve citation: \(error.localizedDescription)", style: .error)
         }
     }
 
     func jumpToSourceReader(citation: ResolvedCitation) async {
         presentedCitationSheet = nil
         selectedSection = .sources
+        selectedSourcesTab = .library
         await loadSourceReader(sourceID: citation.sourceID, highlight: citation)
     }
 
@@ -974,9 +1490,9 @@ final class AppState {
             )
             await reloadActiveNotebookData()
             await selectNote(result.note.id)
-            showToast("Clipped with verified W3C anchor [^\(result.citationKey)] into \"\(result.note.title)\"", style: .success)
+            showToast("Saved excerpt to \"\(result.note.title)\"", style: .success)
         } catch {
-            showToast("Clip to note failed: \(error.localizedDescription)", style: .error)
+            showToast("Could not save to note: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -995,12 +1511,7 @@ final class AppState {
                 effort: providerSelection.effort
             )
             await reloadActiveNotebookData()
-            let fallbackTag = report.usedOfflineFallback ? " (offline local draft)" : ""
-            let cacheTag = report.cacheHit ? " (cache hit · 0 turns)" : ""
-            showToast(
-                "Staged \(report.stagedItems.count) flashcard candidate(s) in Card Staging Queue\(fallbackTag)\(cacheTag).",
-                style: .success
-            )
+            showToast("Drafted \(report.stagedItems.count) card(s) into Study Staging.", style: .success)
             selectedSection = .study
             selectedStudyTab = .stagingQueue
         } catch {
@@ -1020,7 +1531,7 @@ final class AppState {
         guard let engine, let notebookID = selectedNotebookID else { return }
         let trimmed = seedURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            showToast("Enter a seed URL to start a bounded crawl.", style: .warning)
+            showToast("Enter a URL to start crawling.", style: .warning)
             return
         }
 
@@ -1030,7 +1541,7 @@ final class AppState {
         crawlPagesFetched = 0
         crawlPagesStaged = 0
         crawlPagesFiltered = 0
-        crawlEventLog = ["Starting bounded crawl (\(mode.rawValue), depth ≤ \(maxDepth), max \(maxPages) pages, τ = \(String(format: "%.2f", relevanceThreshold)))"]
+        crawlEventLog = ["Crawling \(trimmed) (depth ≤ \(maxDepth), max \(maxPages) pages)"]
 
         activeCrawlTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1052,7 +1563,7 @@ final class AppState {
                         self.crawlPagesFiltered = filtered
                         self.crawlCurrentURL = currentURL
                     case .candidateDiscovered(let candidate):
-                        self.crawlEventLog.insert("Staged (\(OLNFormatters.percentage(candidate.relevanceScore))): \(candidate.title)", at: 0)
+                        self.crawlEventLog.insert("Found (\(OLNFormatters.percentage(candidate.relevanceScore))): \(candidate.title)", at: 0)
                         await self.refreshTriageLists()
                     case .pageSkipped(let url, let reason):
                         self.crawlEventLog.insert("Skipped \(url): \(reason)", at: 0)
@@ -1063,16 +1574,16 @@ final class AppState {
                         self.crawlPagesFetched = job.pagesFetched
                         self.crawlPagesStaged = job.pagesStaged
                         self.crawlPagesFiltered = job.pagesFiltered
-                        self.crawlEventLog.insert("Crawl completed: \(job.pagesStaged) staged, \(job.pagesFiltered) filtered (0 LLM calls).", at: 0)
+                        self.crawlEventLog.insert("Finished: \(job.pagesStaged) added to inbox, \(job.pagesFiltered) filtered.", at: 0)
                         await self.refreshTriageLists()
-                        self.showToast("Auto-crawl finished: \(job.pagesStaged) candidate(s) quarantined for triage.", style: .success)
+                        self.showToast("Crawl complete: \(job.pagesStaged) item(s) added to Inbox.", style: .success)
                     }
                     if self.crawlEventLog.count > 40 {
                         self.crawlEventLog = Array(self.crawlEventLog.prefix(40))
                     }
                 }
             } catch is CancellationError {
-                self.crawlEventLog.insert("Crawl cancelled by user.", at: 0)
+                self.crawlEventLog.insert("Crawl cancelled.", at: 0)
             } catch {
                 self.crawlEventLog.insert("Crawl error: \(error.localizedDescription)", at: 0)
                 self.showToast("Crawl failed: \(error.localizedDescription)", style: .error)
@@ -1096,7 +1607,7 @@ final class AppState {
                 InboxCaptureRequestDTO(url: trimmed, title: title, note: nil, targetNotebookID: notebookID)
             )
             await refreshTriageLists()
-            showToast("Captured \"\(captured.title)\" into quarantined Reading Triage Inbox.", style: .success)
+            showToast("Captured \"\(captured.title)\" into Inbox.", style: .success)
         } catch {
             showToast("Capture failed: \(error.localizedDescription)", style: .error)
         }
@@ -1109,15 +1620,15 @@ final class AppState {
             await reloadActiveNotebookData()
             let verb: String
             switch action {
-            case .promoteSupplemental: verb = "Promoted to Tier 2 Supplemental & indexed"
-            case .promotePinned: verb = "Promoted to Tier 1 Pinned & indexed"
+            case .promoteSupplemental: verb = "Added to Library"
+            case .promotePinned: verb = "Pinned to Library"
             case .saveLater: verb = "Saved for later"
             case .dismiss: verb = "Dismissed"
             case .muteDomain: verb = "Muted domain"
             }
             showToast("\(verb): \"\(result.title)\"", style: (action == .promoteSupplemental || action == .promotePinned) ? .success : .info)
         } catch {
-            showToast("Triage failed: \(error.localizedDescription)", style: .error)
+            showToast("Action failed: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1158,7 +1669,7 @@ final class AppState {
             await reloadActiveNotebookData()
             selectedSection = .notes
             await selectNote(doc.note.id)
-            showToast("Created note \"\(doc.note.title)\"", style: .success)
+            showToast("Created \"\(doc.note.title)\"", style: .success)
         } catch {
             showToast("Could not create note: \(error.localizedDescription)", style: .error)
         }
@@ -1167,7 +1678,7 @@ final class AppState {
     func updateActiveNoteBody(_ newBody: String) {
         guard activeNoteBodyDraft != newBody else { return }
         activeNoteBodyDraft = newBody
-        noteSaveStatus = "Editing..."
+        noteSaveStatus = "Editing"
         noteAutoSaveTask?.cancel()
 
         guard let noteID = selectedNoteID else { return }
@@ -1181,7 +1692,7 @@ final class AppState {
     func saveActiveNoteNow(noteID: ULID? = nil, body: String? = nil) async {
         guard let engine, let targetID = noteID ?? selectedNoteID else { return }
         let contentToSave = body ?? activeNoteBodyDraft
-        noteSaveStatus = "Saving..."
+        noteSaveStatus = "Saving…"
         do {
             let savedDoc = try await engine.saveNoteContent(noteID: targetID, markdown: contentToSave)
             if selectedNoteID == targetID {
@@ -1192,7 +1703,7 @@ final class AppState {
                 notes = (try? await engine.listNotes(notebookID: nbID)) ?? notes
                 graphEdges = (try? await engine.listGraphEdges(notebookID: nbID, includeSuggested: true, includeRejected: false)) ?? graphEdges
             }
-            noteSaveStatus = "Saved to .md"
+            noteSaveStatus = "Saved"
         } catch {
             noteSaveStatus = "Save failed"
             showToast("Failed to save note: \(error.localizedDescription)", style: .error)
@@ -1212,7 +1723,7 @@ final class AppState {
                 activeNoteDocument = refreshed
                 activeNoteBodyDraft = refreshed.bodyMarkdown
                 activeNoteBacklinks = (try? await engine.fetchNoteBacklinks(noteID: currentID)) ?? []
-                noteSaveStatus = "Synced external edit"
+                noteSaveStatus = "Synced"
             }
         }
     }
@@ -1242,10 +1753,10 @@ final class AppState {
             await reloadGraphLayout()
 
             if result.updatedItem.enrollmentStatus == .leech {
-                showToast("Card auto-flagged as Leech (≥ 4 lapses). Inspect concept or rewrite prompt.", style: .warning)
+                showToast("Card flagged as tricky (≥ 4 lapses). Consider refining the prompt.", style: .warning)
             }
         } catch {
-            showToast("Review commit failed: \(error.localizedDescription)", style: .error)
+            showToast("Could not save review: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1254,9 +1765,9 @@ final class AppState {
         do {
             _ = try await engine.approveStagedCard(studyItemID: itemID)
             await reloadActiveNotebookData()
-            showToast("Activated card into FSRS-6 daily queue.", style: .success)
+            showToast("Card added to Review queue.", style: .success)
         } catch {
-            showToast("Could not activate card: \(error.localizedDescription)", style: .error)
+            showToast("Could not approve card: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1269,9 +1780,9 @@ final class AppState {
                 answerMarkdown: answer
             )
             await reloadActiveNotebookData()
-            showToast("Edited, re-linted, and activated card.", style: .success)
+            showToast("Card updated and added to Review queue.", style: .success)
         } catch {
-            showToast("Could not save & activate card: \(error.localizedDescription)", style: .error)
+            showToast("Could not save card: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1280,16 +1791,16 @@ final class AppState {
         do {
             _ = try await engine.rejectStagedCard(studyItemID: itemID)
             await reloadActiveNotebookData()
-            showToast("Rejected staged candidate.", style: .info)
+            showToast("Card dismissed.", style: .info)
         } catch {
-            showToast("Could not reject card: \(error.localizedDescription)", style: .error)
+            showToast("Could not dismiss card: \(error.localizedDescription)", style: .error)
         }
     }
 
     func handleFrontierTap(_ item: StudyFrontierItem) async {
         switch item.reason {
         case .staleMasteredConcept:
-            selectedSection = .diffs
+            openSourcesTab(.updates)
         case .weakPrerequisite:
             selectedSection = .graph
             graphViewMode = .prerequisiteDAG
@@ -1393,10 +1904,9 @@ final class AppState {
                 modelID: providerSelection.modelID
             )
             stalePatchDrafts[studyItemID] = draft
-            let note = draft.usedOfflineFallback ? " (offline draft)" : ""
-            showToast("Drafted updated card patch\(note) — review before approving.", style: .success)
+            showToast("Drafted suggested update — review before applying.", style: .success)
         } catch {
-            showToast("Draft patch failed: \(error.localizedDescription)", style: .error)
+            showToast("Draft failed: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1417,11 +1927,11 @@ final class AppState {
             stalePatchDrafts.removeValue(forKey: studyItemID)
             await reloadActiveNotebookData()
             let detail = isSubstantive
-                ? "Soft FSRS reset applied (S = \(String(format: "%.1fd", updated.fsrs.stability)) ≤ 3d); history preserved."
-                : "Minor fix approved; existing FSRS stability (\(String(format: "%.1fd", updated.fsrs.stability))) preserved."
+                ? "Updated card with soft reset (stability \(String(format: "%.1fd", updated.fsrs.stability)))."
+                : "Updated card while preserving stability (\(String(format: "%.1fd", updated.fsrs.stability)))."
             showToast(detail, style: .success)
         } catch {
-            showToast("Failed to resolve stale card: \(error.localizedDescription)", style: .error)
+            showToast("Could not update card: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -1482,7 +1992,7 @@ final class AppState {
             try await engine.setDirectAPIKey(provider: provider, apiKey: apiKey)
             self.providerSelection = await engine.currentProviderSelection()
             await refreshProviderHealth()
-            showToast("Saved \(provider.rawValue.uppercased()) API key securely in macOS Keychain.", style: .success)
+            showToast("Saved \(provider.rawValue.uppercased()) key in Keychain.", style: .success)
             return true
         } catch {
             showToast("Keychain save failed: \(error.localizedDescription)", style: .error)
@@ -1495,7 +2005,7 @@ final class AppState {
         do {
             try await engine.deleteDirectAPIKey(provider: provider)
             await refreshProviderHealth()
-            showToast("Removed \(provider.rawValue.uppercased()) API key from Keychain.", style: .info)
+            showToast("Removed \(provider.rawValue.uppercased()) key from Keychain.", style: .info)
         } catch {
             showToast("Keychain delete failed: \(error.localizedDescription)", style: .error)
         }
@@ -1507,7 +2017,7 @@ final class AppState {
             let report = try await engine.rebuildSearchIndex()
             lastRebuildReport = report
             showToast(
-                "Rebuilt disposable .cache/search-index.sqlite: \(report.indexedChunkCount) chunks across \(report.indexedSourceCount) sources & \(report.indexedNoteCount) notes in \(report.durationMs) ms.",
+                "Rebuilt search index: \(report.indexedChunkCount) passages in \(report.durationMs) ms.",
                 style: .success
             )
         } catch {
@@ -1521,7 +2031,7 @@ final class AppState {
             let result = try await engine.exportJSONLBackup()
             lastBackupResult = result
             showToast(
-                "Exported append-only JSONL backup (+\(result.appendedReviewEventCount) reviews, +\(result.appendedStudyItemCount) study items).",
+                "Exported backup (+\(result.appendedReviewEventCount) reviews, +\(result.appendedStudyItemCount) cards).",
                 style: .success
             )
         } catch {
@@ -1541,16 +2051,14 @@ final class AppState {
             }
             NSApp.setActivationPolicy(.accessory)
         }
-        showToast(
-            "Entered State 1 Deep Idle (reaped \(report.reapedWarmWorkersBefore) worker(s), unloaded embedder, shrunk SQLite).",
-            style: .info
-        )
+        showToast("Entered low-memory idle mode.", style: .info)
     }
 
     func wakeFromDeepIdle() {
         isDeepIdle = false
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
+        applyAppKitAppearance()
         if let mainWindow = NSApp.windows.first(where: { $0.canBecomeMain }) {
             mainWindow.makeKeyAndOrderFront(nil)
         }

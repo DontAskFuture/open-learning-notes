@@ -5,6 +5,7 @@ import SwiftUI
 struct CommandPaletteSheet: View {
     @Bindable var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var query: String = ""
     @State private var searchHits: [HybridSearchHit] = []
@@ -29,27 +30,27 @@ struct CommandPaletteSheet: View {
     }
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(spacing: 0) {
-            // Spotlight Search Input Bar
             HStack(spacing: 10) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
 
-                TextField("Search chunks, notes, concepts, or jump to a command...", text: $query)
+                TextField("Search sources, notes, concepts, or commands…", text: $query)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
+                    .foregroundStyle(theme.inkPrimary)
                     .focused($queryFocused)
                     .onSubmit {
                         openTopResult()
                     }
 
                 if let latency = searchLatencyMs {
-                    PillBadge(
-                        text: String(format: "%.1f ms · RRF", latency),
-                        systemImage: "bolt.fill",
-                        tint: OLNTheme.masteredEmerald
-                    )
+                    Text("\(Int(latency.rounded())) ms")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.inkTertiary)
                 }
 
                 Button { dismiss() } label: {
@@ -60,15 +61,15 @@ struct CommandPaletteSheet: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 13)
-            .background(OLNTheme.cardBackground)
+            .background(theme.card)
 
             Divider()
+                .overlay(theme.border)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // 1. Hybrid Chunk Search Hits (<15 ms FTS5 + vDSP RRF)
+                VStack(alignment: .leading, spacing: 16) {
                     if !searchHits.isEmpty {
-                        sectionHeader("HYBRID SOURCE & NOTE PASSAGES (\(searchHits.count))")
+                        sectionHeader("PASSAGES", theme: theme)
                         VStack(spacing: 6) {
                             ForEach(searchHits, id: \.chunkID) { hit in
                                 Button {
@@ -77,25 +78,21 @@ struct CommandPaletteSheet: View {
                                 } label: {
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            PillBadge(
-                                                text: OLNTheme.shortBadgeTitle(for: hit.trustTier),
-                                                tint: OLNTheme.color(for: hit.trustTier)
-                                            )
                                             Text(hit.sourceTitle)
                                                 .font(.system(size: 12.5, weight: .semibold))
-                                                .foregroundStyle(.primary)
-                                            Text("§ \(hit.headingPath)")
-                                                .font(.system(size: 11, design: .monospaced))
-                                                .foregroundStyle(.secondary)
+                                                .foregroundStyle(theme.inkPrimary)
+                                                .lineLimit(1)
+                                            Text("·")
+                                                .foregroundStyle(theme.inkTertiary)
+                                            Text(hit.headingPath.components(separatedBy: " > ").last ?? hit.headingPath)
+                                                .font(.system(size: 11.5))
+                                                .foregroundStyle(theme.inkSecondary)
                                                 .lineLimit(1)
                                             Spacer()
-                                            Text(String(format: "RRF %.3f", hit.rrfScore))
-                                                .font(.system(size: 10, design: .monospaced))
-                                                .foregroundStyle(.tertiary)
                                         }
                                         Text(hit.snippet.isEmpty ? hit.fullChunkText : hit.snippet)
                                             .font(.system(size: 11.5))
-                                            .foregroundStyle(.secondary)
+                                            .foregroundStyle(theme.inkSecondary)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
                                     }
@@ -103,11 +100,11 @@ struct CommandPaletteSheet: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .fill(OLNTheme.cardBackground)
+                                            .fill(theme.card)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                                            .strokeBorder(theme.border, lineWidth: 0.75)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -115,11 +112,11 @@ struct CommandPaletteSheet: View {
                         }
                     }
 
-                    // 2. Matching Concepts (Jump to Mastery Graph)
                     if !matchingConcepts.isEmpty {
-                        sectionHeader("CONCEPTS")
-                        VStack(spacing: 5) {
+                        sectionHeader("CONCEPTS", theme: theme)
+                        VStack(spacing: 4) {
                             ForEach(matchingConcepts) { concept in
+                                let mastery = theme.masteryColors(for: concept.cachedMasteryState)
                                 Button {
                                     dismiss()
                                     appState.selectedSection = .graph
@@ -128,25 +125,19 @@ struct CommandPaletteSheet: View {
                                 } label: {
                                     HStack(spacing: 8) {
                                         Circle()
-                                            .fill(OLNTheme.color(for: concept.cachedMasteryState))
-                                            .frame(width: 9, height: 9)
+                                            .fill(mastery.dot)
+                                            .frame(width: 7.5, height: 7.5)
                                         Text(concept.canonicalName)
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundStyle(.primary)
+                                            .font(.system(size: 13, weight: .medium))
+                                            .foregroundStyle(theme.inkPrimary)
                                         Spacer()
-                                        PillBadge(
-                                            text: OLNTheme.label(for: concept.cachedMasteryState),
-                                            tint: OLNTheme.color(for: concept.cachedMasteryState)
-                                        )
-                                        Text("\(concept.activeItemCount) cards")
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.secondary)
+                                        SoftBadge(text: OLNTheme.label(for: concept.cachedMasteryState), ink: mastery.ink, background: mastery.bg)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(OLNTheme.cardBackground)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(theme.card)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -154,10 +145,9 @@ struct CommandPaletteSheet: View {
                         }
                     }
 
-                    // 3. Matching Notes (Open in TextKit 2 Editor)
                     if !matchingNotes.isEmpty {
-                        sectionHeader("MARKDOWN NOTES")
-                        VStack(spacing: 5) {
+                        sectionHeader("NOTES", theme: theme)
+                        VStack(spacing: 4) {
                             ForEach(matchingNotes) { note in
                                 Button {
                                     dismiss()
@@ -165,21 +155,22 @@ struct CommandPaletteSheet: View {
                                     Task { await appState.selectNote(note.id) }
                                 } label: {
                                     HStack(spacing: 8) {
-                                        Image(systemName: "doc.text.fill")
-                                            .foregroundStyle(OLNTheme.userNotePurple)
+                                        Image(systemName: "doc.text")
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(theme.purpleInk)
                                         Text(note.title)
                                             .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(.primary)
+                                            .foregroundStyle(theme.inkPrimary)
                                         Spacer()
                                         Text(note.noteType.rawValue.capitalized)
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(theme.inkTertiary)
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 7)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(OLNTheme.cardBackground)
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(theme.card)
                                     )
                                 }
                                 .buttonStyle(.plain)
@@ -187,36 +178,46 @@ struct CommandPaletteSheet: View {
                         }
                     }
 
-                    // 4. Quick Commands
-                    sectionHeader("QUICK COMMANDS")
-                    VStack(spacing: 5) {
-                        commandRow("Ask Grounded Question: \"\(query.isEmpty ? "..." : query)\"", icon: "sparkles.rectangle.stack", shortcut: "⌘1") {
+                    sectionHeader("COMMANDS", theme: theme)
+                    VStack(spacing: 4) {
+                        commandRow(
+                            query.isEmpty ? "New Conversation" : "Ask: \"\(query)\"",
+                            icon: "bubble.left.and.text.bubble.right",
+                            shortcut: "⌘1",
+                            theme: theme
+                        ) {
                             let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
                             dismiss()
                             appState.selectedSection = .qa
                             if !q.isEmpty {
                                 appState.submitQuestion(q)
+                            } else {
+                                appState.startNewChat()
                             }
                         }
-                        commandRow("Create New Markdown Note", icon: "square.and.pencil", shortcut: "⌘N") {
+                        commandRow("New Note", icon: "square.and.pencil", shortcut: "⌘N", theme: theme) {
                             dismiss()
                             Task { await appState.createNewNote() }
                         }
-                        commandRow("Ping All Rolling Documentation", icon: "antenna.radiowaves.left.and.right", shortcut: "⇧⌘P") {
+                        commandRow("New Project…", icon: "folder.badge.plus", shortcut: "⌥⌘N", theme: theme) {
+                            dismiss()
+                            appState.presentedProjectSheet = .create
+                        }
+                        commandRow("Check Sources for Updates", icon: "arrow.triangle.2.circlepath", shortcut: "⇧⌘P", theme: theme) {
                             dismiss()
                             Task { await appState.pingAllSources() }
                         }
-                        commandRow("Open Settings & LLM Backends", icon: "gearshape", shortcut: "⌘,") {
+                        commandRow("Settings", icon: "gearshape", shortcut: "⌘,", theme: theme) {
                             dismiss()
                             appState.showSettingsSheet = true
                         }
                     }
                 }
-                .padding(14)
+                .padding(16)
             }
         }
-        .frame(width: 660, height: 500)
-        .background(OLNTheme.windowBackground)
+        .frame(width: 620, height: 480)
+        .background(theme.canvas)
         .onAppear {
             queryFocused = true
         }
@@ -225,10 +226,11 @@ struct CommandPaletteSheet: View {
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
+    private func sectionHeader(_ title: String, theme: ThemePalette) -> some View {
         Text(title)
-            .font(.system(size: 10, weight: .bold))
-            .foregroundStyle(.tertiary)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(theme.inkTertiary)
+            .tracking(0.6)
             .padding(.horizontal, 4)
     }
 
@@ -236,24 +238,27 @@ struct CommandPaletteSheet: View {
         _ title: String,
         icon: String,
         shortcut: String,
+        theme: ThemePalette,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 Image(systemName: icon)
-                    .foregroundStyle(Color.accentColor)
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.accent)
                     .frame(width: 18)
                 Text(title)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.inkPrimary)
+                    .lineLimit(1)
                 Spacer()
                 KeycapBadge(shortcut)
             }
             .padding(.horizontal, 10)
-            .padding(.vertical, 7)
+            .padding(.vertical, 7.5)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(OLNTheme.cardBackground)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.card)
             )
         }
         .buttonStyle(.plain)

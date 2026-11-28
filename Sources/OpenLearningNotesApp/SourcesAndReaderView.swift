@@ -4,67 +4,199 @@ import CoreModels
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct SourcesAndReaderView: View {
+// MARK: - Unified Sources Hub (`Library` · `Inbox` · `Updates`)
+
+struct SourcesWorkspaceView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
+        VStack(spacing: 0) {
+            unifiedHeaderBar(theme: theme)
+
+            Divider()
+                .overlay(theme.border)
+
+            switch appState.selectedSourcesTab {
+            case .library:
+                SourcesLibraryView(appState: appState)
+            case .inbox:
+                ReadingTriageView(appState: appState)
+            case .updates:
+                UpstreamDiffsView(appState: appState)
+            }
+        }
+        .background(theme.canvas)
+    }
+
+    private func unifiedHeaderBar(theme: ThemePalette) -> some View {
+        HStack(spacing: 12) {
+            // Segmented Hub Switcher: Library · Inbox · Updates
+            HStack(spacing: 2) {
+                segmentButton(.library, count: nil, badgeTint: nil, theme: theme)
+                segmentButton(
+                    .inbox,
+                    count: appState.pendingTriageCount > 0 ? appState.pendingTriageCount : nil,
+                    badgeTint: (theme.amberInk, theme.amberBg),
+                    theme: theme
+                )
+                segmentButton(
+                    .updates,
+                    count: appState.totalStaleCount > 0 ? appState.totalStaleCount : nil,
+                    badgeTint: (theme.indigoInk, theme.indigoBg),
+                    theme: theme
+                )
+            }
+            .padding(3)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(theme.cardMuted)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(theme.border, lineWidth: 0.75)
+            )
+
+            Spacer()
+
+            Button {
+                Task { await appState.pingAllSources() }
+            } label: {
+                HStack(spacing: 5) {
+                    if appState.isPingingSources {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    Text("Ping")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .foregroundStyle(theme.inkPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(theme.border, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.isPingingSources || appState.sources.isEmpty)
+            .help("Check sources for upstream changes")
+
+            Button {
+                appState.showPinSourceSheet = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Pin")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(Color.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.accentFill)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Pin a URL, PDF, or Markdown source")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(theme.canvas)
+    }
+
+    private func segmentButton(
+        _ tab: SourcesHubTab,
+        count: Int?,
+        badgeTint: (Color, Color)?,
+        theme: ThemePalette
+    ) -> some View {
+        let isSelected = appState.selectedSourcesTab == tab
+        return Button {
+            withAnimation(.easeOut(duration: 0.14)) {
+                appState.selectedSourcesTab = tab
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Text(tab.rawValue)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+
+                if let count, let badgeTint {
+                    Text("\(count)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .foregroundStyle(badgeTint.0)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 1)
+                        .background(Capsule().fill(badgeTint.1))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(isSelected ? theme.card : Color.clear)
+                    .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Library Segment (Source List + Native Markdown / PDF Reader)
+
+private struct SourcesLibraryView: View {
+    @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showExtractedTextForPDF: Bool = false
     @State private var showClipPopover: Bool = false
     @State private var clipQuoteDraft: String = ""
 
     var body: some View {
-        HSplitView {
-            sourceListColumn
-                .frame(minWidth: 270, idealWidth: 315, maxWidth: 390)
+        let theme = ThemePalette.resolve(colorScheme)
 
-            sourceReaderColumn
+        HSplitView {
+            sourceListColumn(theme: theme)
+                .frame(minWidth: 250, idealWidth: 280, maxWidth: 340)
+
+            sourceReaderColumn(theme: theme)
                 .frame(minWidth: 480, maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     // MARK: - Left Source List
 
-    private var sourceListColumn: some View {
+    private func sourceListColumn(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Sources (\(appState.sources.count))")
-                    .font(.system(size: 13.5, weight: .bold))
-                Spacer()
-                Button {
-                    Task { await appState.pingAllSources() }
-                } label: {
-                    Label("Ping All", systemImage: "antenna.radiowaves.left.and.right")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(appState.isPingingSources || appState.sources.isEmpty)
-
-                Button {
-                    appState.showPinSourceSheet = true
-                } label: {
-                    Label("Pin", systemImage: "plus")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
-            .padding(12)
-            .background(OLNTheme.cardBackground)
-
-            Divider()
-
             if appState.sources.isEmpty {
                 VStack(spacing: 12) {
-                    Image(systemName: "doc.text.magnifyingglass")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.tertiary)
-                    Text("No Pinned Sources")
-                        .font(.headline)
-                    Text("Pin official docs (`llms.txt`, GitHub `/docs`, URLs) or local PDF/Markdown files.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "books.vertical")
+                        .font(.system(size: 28))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("No sources yet")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    Text("Pin documentation, web articles, PDFs, or Markdown files.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.inkSecondary)
                         .multilineTextAlignment(.center)
                     Button("Pin First Source") {
                         appState.showPinSourceSheet = true
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -72,19 +204,18 @@ struct SourcesAndReaderView: View {
                 ScrollView {
                     LazyVStack(spacing: 6) {
                         ForEach(appState.sources) { source in
-                            sourceRow(source)
+                            sourceRow(source, theme: theme)
                         }
                     }
                     .padding(10)
                 }
             }
         }
-        .background(OLNTheme.windowBackground)
+        .background(theme.rail)
     }
 
-    private func sourceRow(_ source: SourceDTO) -> some View {
+    private func sourceRow(_ source: SourceDTO, theme: ThemePalette) -> some View {
         let isSelected = appState.selectedSource?.id == source.id
-        let tierColor = OLNTheme.color(for: source.trustTier)
 
         return HStack(alignment: .top, spacing: 8) {
             Toggle("", isOn: Binding(
@@ -96,39 +227,37 @@ struct SourcesAndReaderView: View {
             .labelsHidden()
             .toggleStyle(.checkbox)
             .controlSize(.small)
-            .padding(.top, 3)
+            .padding(.top, 2)
 
             Button {
                 Task { await appState.loadSourceReader(sourceID: source.id) }
             } label: {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 6) {
-                        Image(systemName: OLNTheme.icon(for: source.sourceType))
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(tierColor)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .top, spacing: 6) {
                         Text(source.title)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundStyle(theme.inkPrimary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
+                        Spacer(minLength: 4)
+                        if source.trustTier == .pinnedAuthoritative {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(theme.accent)
+                                .padding(.top, 2)
+                        }
                     }
 
-                    Text(source.canonicalURL)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
                     HStack(spacing: 6) {
-                        PillBadge(text: OLNTheme.badgeTitle(for: source.trustTier), tint: tierColor)
-                        PillBadge(
-                            text: source.versionMode == .rollingLatest ? "Rolling" : "Frozen",
-                            tint: source.versionMode == .rollingLatest ? OLNTheme.masteredEmerald : OLNTheme.unexploredSlate
-                        )
-                        Spacer()
-                        Text("Ping: \(OLNFormatters.relativeDate(source.lastPingedAt))")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.tertiary)
+                        Text(OLNFormatters.shortHost(from: source.canonicalURL))
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.inkTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Text(OLNTheme.label(for: source.sourceType))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.inkTertiary)
                     }
                 }
                 .contentShape(Rectangle())
@@ -138,33 +267,37 @@ struct SourcesAndReaderView: View {
         .padding(10)
         .background(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(isSelected ? Color.accentColor.opacity(0.11) : OLNTheme.cardBackground)
+                .fill(isSelected ? theme.card : Color.clear)
+                .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 4, y: 1)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isSelected ? Color.accentColor.opacity(0.45) : OLNTheme.subtleBorder, lineWidth: isSelected ? 1.2 : 0.75)
+                .strokeBorder(isSelected ? theme.borderStrong : Color.clear, lineWidth: 0.75)
         )
     }
 
     // MARK: - Right Native Source Reader
 
-    private var sourceReaderColumn: some View {
+    private func sourceReaderColumn(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
             if let source = appState.selectedSource {
-                readerHeader(source)
+                readerHeader(source, theme: theme)
+
                 Divider()
+                    .overlay(theme.border)
 
                 if let pingReport = appState.lastPingReport, pingReport.source.id == source.id {
-                    pingReportBanner(pingReport)
+                    pingReportBanner(pingReport, theme: theme)
                     Divider()
+                        .overlay(theme.border)
                 }
 
-                // Native AppKit PDFView or Canonical Markdown Reader
                 if source.sourceType == .pdf, let pdfData = appState.selectedSourcePDFData, !showExtractedTextForPDF {
                     PDFKitView(
                         data: pdfData,
                         targetPageNumber: appState.activeReaderHighlight?.pageNumber,
-                        highlightQuote: appState.activeReaderHighlight?.excerpt
+                        highlightQuote: appState.activeReaderHighlight?.excerpt,
+                        colorScheme: colorScheme
                     )
                 } else {
                     HighlightedMarkdownPassageView(
@@ -172,66 +305,56 @@ struct SourcesAndReaderView: View {
                         highlightQuote: appState.activeReaderHighlight?.excerpt,
                         highlightHeadingPath: appState.activeReaderHighlight?.headingPath
                     )
-                    .background(OLNTheme.editorBackground)
                 }
             } else {
                 VStack(spacing: 10) {
                     Image(systemName: "doc.plaintext")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.tertiary)
-                    Text("Select a Source to Read & Ping")
-                        .font(.headline)
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 28))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("Select a source to read")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(theme.editorSurface)
             }
         }
     }
 
-    private func readerHeader(_ source: SourceDTO) -> some View {
+    private func readerHeader(_ source: SourceDTO, theme: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        PillBadge(
-                            text: OLNTheme.badgeTitle(for: source.trustTier),
-                            tint: OLNTheme.color(for: source.trustTier)
-                        )
-                        PillBadge(
-                            text: OLNTheme.label(for: source.sourceType),
-                            systemImage: OLNTheme.icon(for: source.sourceType),
-                            tint: OLNTheme.unexploredSlate
-                        )
-                        if source.status != .active {
-                            PillBadge(
-                                text: source.status.rawValue,
-                                systemImage: "exclamationmark.triangle.fill",
-                                tint: OLNTheme.fragileCoral,
-                                filled: true
-                            )
-                        }
-                    }
-
                     Text(source.title)
-                        .font(.system(size: 16, weight: .bold))
+                        .font(.system(size: 16.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
                         .lineLimit(2)
 
-                    Text(source.canonicalURL)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    HStack(spacing: 8) {
+                        if source.trustTier == .pinnedAuthoritative {
+                            SoftBadge(text: "Pinned", systemImage: "pin.fill", ink: theme.blueInk, background: theme.blueBg)
+                        } else {
+                            SoftBadge(text: "Supplemental", ink: theme.tealInk, background: theme.tealBg)
+                        }
+
+                        Text(source.canonicalURL)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.inkTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
 
-                Spacer()
+                Spacer(minLength: 10)
 
                 if source.sourceType == .pdf && appState.selectedSourcePDFData != nil {
                     Picker("View", selection: $showExtractedTextForPDF) {
-                        Text("PDF View").tag(false)
-                        Text("OCR Markdown").tag(true)
+                        Text("PDF").tag(false)
+                        Text("Text").tag(true)
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 190)
+                    .frame(width: 140)
+                    .controlSize(.small)
                 }
             }
 
@@ -239,24 +362,11 @@ struct SourcesAndReaderView: View {
                 Button {
                     Task { await appState.pingSource(source.id) }
                 } label: {
-                    Label("Ping Now", systemImage: "antenna.radiowaves.left.and.right")
+                    Label("Check Update", systemImage: "arrow.triangle.2.circlepath")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(appState.isPingingSources)
-
-                Button {
-                    Task { await appState.simulateUpstreamDocEdit(sourceID: source.id) }
-                } label: {
-                    Label("Simulate Upstream Doc Edit (Demo)", systemImage: "wand.and.stars")
-                }
-                .buttonStyle(.bordered)
-                .tint(OLNTheme.staleIndigo)
-                .controlSize(.small)
-                .disabled(appState.isPingingSources)
-                .help("Runs local per-heading SHA-256 diffing + W3C fuzzy re-anchoring to flag stale cards/notes in real time")
-
-                Spacer()
 
                 Button {
                     let firstSentence = appState.selectedSourceMarkdown
@@ -272,19 +382,20 @@ struct SourcesAndReaderView: View {
                 .controlSize(.small)
                 .popover(isPresented: $showClipPopover, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("Clip Verbatim Passage with W3C Anchor")
-                            .font(.headline)
+                        Text("Clip Passage to Note")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
                         TextEditor(text: $clipQuoteDraft)
                             .font(.system(size: 12.5))
                             .frame(width: 340, height: 96)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.8)
+                                RoundedRectangle(cornerRadius: 7)
+                                    .strokeBorder(theme.border, lineWidth: 0.8)
                             )
                         HStack {
                             Spacer()
                             Button("Cancel") { showClipPopover = false }
-                            Button("Save Clip to Note") {
+                            Button("Save to Note") {
                                 let quote = clipQuoteDraft
                                 showClipPopover = false
                                 Task {
@@ -300,6 +411,7 @@ struct SourcesAndReaderView: View {
                         }
                     }
                     .padding(14)
+                    .background(theme.card)
                 }
 
                 Button {
@@ -309,56 +421,74 @@ struct SourcesAndReaderView: View {
                         ProgressView()
                             .controlSize(.small)
                     } else {
-                        let estimateLabel = appState.activeSourceTurnEstimate?.displayLabel ?? "~1 turn"
-                        Label("Draft Flashcards (\(estimateLabel))", systemImage: "rectangle.stack.badge.plus")
+                        Label("Draft Cards", systemImage: "rectangle.stack.badge.plus")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(appState.isDraftingCards)
+
+                Spacer()
+
+                Menu {
+                    Button {
+                        Task { await appState.simulateUpstreamDocEdit(sourceID: source.id) }
+                    } label: {
+                        Label("Simulate Upstream Edit (Demo)", systemImage: "wand.and.stars")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 14))
+                        .foregroundStyle(theme.inkSecondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("More source actions")
             }
         }
-        .padding(14)
-        .background(OLNTheme.cardBackground)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 13)
+        .background(theme.card)
     }
 
-    private func pingReportBanner(_ report: PingDiffReport) -> some View {
+    private func pingReportBanner(_ report: PingDiffReport, theme: ThemePalette) -> some View {
         let changed = report.response.changed
         let staleCount = report.response.staleAnchorCount
         return HStack(spacing: 10) {
-            Image(systemName: changed ? "sparkles.square.filled.on.square" : "checkmark.circle.fill")
-                .foregroundStyle(changed ? OLNTheme.staleIndigo : OLNTheme.masteredEmerald)
+            Image(systemName: changed ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill")
+                .foregroundStyle(changed ? theme.indigoInk : theme.emeraldInk)
             VStack(alignment: .leading, spacing: 2) {
-                Text(report.response.message ?? (changed ? "Upstream changes detected" : "No changes detected"))
-                    .font(.system(size: 12, weight: .semibold))
+                Text(report.response.message ?? (changed ? "Upstream changes detected" : "Source is up to date"))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
                 if let diff = report.diffSummary, diff.hasSubstantiveChanges {
-                    Text("Mutated headings: \((diff.mutatedHeadings + diff.addedHeadings).joined(separator: ", ")) · Re-anchored \(report.reanchorResults.count) W3C anchor(s) in \(report.response.latencyMs) ms (0 LLM calls)")
+                    Text("Changed sections: \((diff.mutatedHeadings + diff.addedHeadings).joined(separator: ", "))")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .foregroundStyle(theme.inkSecondary)
+                        .lineLimit(1)
                 }
             }
             Spacer()
             if staleCount > 0 {
-                Button("Review Upstream Diffs") {
-                    appState.selectedSection = .diffs
+                Button("Review Updates") {
+                    appState.openSourcesTab(.updates)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(OLNTheme.staleIndigo)
                 .controlSize(.small)
             }
             Button {
                 appState.lastPingReport = nil
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.inkTertiary)
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background((changed ? OLNTheme.staleIndigo : OLNTheme.masteredEmerald).opacity(0.09))
+        .padding(.horizontal, 18)
+        .padding(.vertical, 9)
+        .background(changed ? theme.indigoBg : theme.emeraldBg)
     }
 }
 
@@ -367,10 +497,11 @@ struct SourcesAndReaderView: View {
 struct PinSourceSheet: View {
     @Bindable var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     enum PinTab: String, CaseIterable, Identifiable {
-        case url = "URL / llms.txt / GitHub"
-        case localFile = "Local MD / PDF"
+        case url = "URL"
+        case localFile = "Local File"
         case pasteMarkdown = "Paste Markdown"
 
         var id: String { rawValue }
@@ -379,7 +510,7 @@ struct PinSourceSheet: View {
     @State private var selectedTab: PinTab = .url
     @State private var urlString: String = ""
     @State private var title: String = ""
-    @State private var pastedMarkdown: String = "# Title\n\n## Section\n\nPaste authoritative technical documentation here..."
+    @State private var pastedMarkdown: String = "# Title\n\n## Section\n\nPaste documentation or notes here…"
     @State private var selectedFileURL: URL?
     @State private var trustTier: CorpusTrustTier = .pinnedAuthoritative
     @State private var versionMode: VersionMode = .rollingLatest
@@ -387,14 +518,18 @@ struct PinSourceSheet: View {
     @State private var isSubmitting: Bool = false
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Pin Authoritative Source", systemImage: "pin.fill")
-                    .font(.title3.bold())
+                Text("Pin Source")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
                 Spacer()
                 Button { dismiss() } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
                 }
                 .buttonStyle(.plain)
             }
@@ -411,22 +546,22 @@ struct PinSourceSheet: View {
                 switch selectedTab {
                 case .url:
                     VStack(alignment: .leading, spacing: 10) {
-                        TextField("URL (supports /llms.txt, GitHub /docs trees, web articles, PDFs)", text: $urlString, prompt: Text("https://docs.swift.org/llms.txt"))
+                        TextField("URL (docs, llms.txt, GitHub, article, or PDF)", text: $urlString, prompt: Text("https://docs.swift.org/llms.txt"))
                             .textFieldStyle(.roundedBorder)
-                        TextField("Optional Custom Title", text: $title, prompt: Text("Auto-detected from document if blank"))
+                        TextField("Title (optional)", text: $title, prompt: Text("Auto-detected from page"))
                             .textFieldStyle(.roundedBorder)
                     }
 
                 case .localFile:
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text(selectedFileURL?.path ?? "No file selected (.md, .pdf, .html, .txt)")
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(selectedFileURL == nil ? .secondary : .primary)
+                            Text(selectedFileURL?.path ?? "Choose a .md, .pdf, .html, or .txt file")
+                                .font(.system(size: 12))
+                                .foregroundStyle(selectedFileURL == nil ? theme.inkSecondary : theme.inkPrimary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
-                            Button("Choose File...") {
+                            Button("Browse…") {
                                 pickLocalFile()
                             }
                             .buttonStyle(.bordered)
@@ -434,42 +569,42 @@ struct PinSourceSheet: View {
                         .padding(10)
                         .background(
                             RoundedRectangle(cornerRadius: 8)
-                                .fill(OLNTheme.cardBackground)
+                                .fill(theme.cardMuted)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8)
-                                .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                                .strokeBorder(theme.border, lineWidth: 0.75)
                         )
 
-                        TextField("Optional Custom Title", text: $title, prompt: Text("Defaults to filename"))
+                        TextField("Title (optional)", text: $title, prompt: Text("Defaults to filename"))
                             .textFieldStyle(.roundedBorder)
                     }
 
                 case .pasteMarkdown:
                     VStack(alignment: .leading, spacing: 8) {
-                        TextField("Document Title", text: $title, prompt: Text("e.g., Swift 6.2 Executor Specification"))
+                        TextField("Title", text: $title, prompt: Text("e.g., Swift 6.2 Executor Specification"))
                             .textFieldStyle(.roundedBorder)
                         TextEditor(text: $pastedMarkdown)
                             .font(.system(size: 12.5, design: .monospaced))
-                            .frame(height: 180)
+                            .frame(height: 170)
                             .overlay(
                                 RoundedRectangle(cornerRadius: 7)
-                                    .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.8)
+                                    .strokeBorder(theme.border, lineWidth: 0.8)
                             )
                     }
                 }
             }
 
             HStack(spacing: 12) {
-                Picker("Trust Tier", selection: $trustTier) {
-                    Text("Tier 1 · Pinned Authoritative").tag(CorpusTrustTier.pinnedAuthoritative)
-                    Text("Tier 2 · Supplemental").tag(CorpusTrustTier.supplementalReading)
+                Picker("Tier", selection: $trustTier) {
+                    Text("Pinned").tag(CorpusTrustTier.pinnedAuthoritative)
+                    Text("Supplemental").tag(CorpusTrustTier.supplementalReading)
                 }
-                Picker("Version", selection: $versionMode) {
-                    Text("Rolling Latest").tag(VersionMode.rollingLatest)
-                    Text("Version Pinned").tag(VersionMode.versionPinned)
+                Picker("Updates", selection: $versionMode) {
+                    Text("Rolling").tag(VersionMode.rollingLatest)
+                    Text("Frozen").tag(VersionMode.versionPinned)
                 }
-                Picker("Ping Cadence", selection: $watchCadence) {
+                Picker("Check", selection: $watchCadence) {
                     Text("Manual").tag(WatchCadence.manual)
                     Text("Daily").tag(WatchCadence.daily)
                     Text("Weekly").tag(WatchCadence.weekly)
@@ -478,9 +613,6 @@ struct PinSourceSheet: View {
             .controlSize(.small)
 
             HStack {
-                Text("Deterministic 5-tier extraction (llms.txt -> GitHub -> Readability -> PDFKit/Vision OCR)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -491,7 +623,7 @@ struct PinSourceSheet: View {
                         ProgressView()
                             .controlSize(.small)
                     } else {
-                        Text("Pin & Index")
+                        Text("Pin Source")
                     }
                 }
                 .buttonStyle(.borderedProminent)
@@ -499,8 +631,9 @@ struct PinSourceSheet: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .padding(20)
-        .frame(width: 560)
+        .padding(22)
+        .frame(width: 520)
+        .background(theme.card)
     }
 
     private var canSubmit: Bool {

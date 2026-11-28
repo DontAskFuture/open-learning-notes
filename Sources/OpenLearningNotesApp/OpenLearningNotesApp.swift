@@ -3,7 +3,7 @@ import CoreEngine
 import CoreModels
 import SwiftUI
 
-// MARK: - AppKit Delegate (Accessory Deep Idle + Graceful CoreEngine Teardown)
+// MARK: - AppKit Delegate (Adaptive Appearance, Deep Idle & Graceful CoreEngine Teardown)
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -11,9 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        appState?.applyAppKitAppearance()
         NSApp.activate(ignoringOtherApps: true)
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+            self?.appState?.applyAppKitAppearance()
             if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
                 window.makeKeyAndOrderFront(nil)
             }
@@ -21,7 +23,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Stay resident in the macOS Menu Bar when closing the last window so Deep Idle (<= 80 MB) works seamlessly.
         false
     }
 
@@ -54,41 +55,58 @@ struct OpenLearningNotesApp: App {
         WindowGroup("Open Learning Notes", id: "main") {
             MainWorkspaceView(appState: appState)
                 .frame(minWidth: 1080, minHeight: 700)
+                .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
+                .onAppear {
+                    appDelegate.appState = appState
+                    appState.applyAppKitAppearance()
+                }
                 .task {
                     appDelegate.appState = appState
                     await appState.bootIfNeeded()
                 }
         }
-        .defaultSize(width: 1360, height: 860)
+        .defaultSize(width: 1380, height: 860)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("New Conversation") {
+                    appState.selectedSection = .qa
+                    appState.startNewChat()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+
                 Button("New Note") {
                     Task { await appState.createNewNote() }
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
-                Button("New Notebook...") {
+                Button("New Notebook…") {
+                    appState.newNotebookPreferredProjectID = appState.activeNotebook?.projectID
                     appState.showNewNotebookSheet = true
                 }
                 .keyboardShortcut("n", modifiers: [.command, .shift])
 
+                Button("New Project…") {
+                    appState.presentedProjectSheet = .create
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+
                 Divider()
 
-                Button("Pin Source...") {
+                Button("Pin Source…") {
                     appState.showPinSourceSheet = true
                 }
                 .keyboardShortcut("p", modifiers: [.command, .option])
             }
 
             CommandGroup(replacing: .appSettings) {
-                Button("Settings & Backends...") {
+                Button("Settings…") {
                     appState.showSettingsSheet = true
                 }
                 .keyboardShortcut(",", modifiers: .command)
             }
 
             CommandMenu("Navigate") {
-                Button("Command Palette (Hybrid Search)") {
+                Button("Search Vault…") {
                     appState.showCommandPalette = true
                 }
                 .keyboardShortcut("k", modifiers: .command)
@@ -104,12 +122,29 @@ struct OpenLearningNotesApp: App {
 
                 Divider()
 
-                Button("Ping All Docs") {
+                Menu("Appearance") {
+                    ForEach(AppearanceMode.allCases) { mode in
+                        Button {
+                            appState.appearanceMode = mode
+                        } label: {
+                            HStack {
+                                Text(mode.label)
+                                if appState.appearanceMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button("Check Sources for Updates") {
                     Task { await appState.pingAllSources() }
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
 
-                Button("Enter Deep Idle (≤ 80 MB)") {
+                Button("Enter Low-Memory Idle") {
                     Task { await appState.enterDeepIdleMode(hideWindows: true) }
                 }
                 .keyboardShortcut("i", modifiers: [.command, .option])
@@ -140,33 +175,33 @@ private struct MenuBarStatusContent: View {
         VStack(alignment: .leading) {
             Text(appState.activeNotebook?.title ?? "Open Learning Notes")
                 .font(.headline)
-            Text("Status: \(appState.menuBarStatusLine)")
+            Text(appState.menuBarStatusLine)
                 .font(.caption)
         }
 
         Divider()
 
-        Text("Due FSRS-6 Cards: \(appState.totalDueCards)")
-        Text("Stale Upstream Diffs: \(appState.totalStaleCount)")
-        Text("Reading Triage Inbox: \(appState.pendingTriageCount)")
+        Text("Due Cards: \(appState.totalDueCards)")
+        Text("Upstream Updates: \(appState.totalStaleCount)")
+        Text("Sources Inbox: \(appState.pendingTriageCount)")
 
         Divider()
 
-        Button("Open Workspace Window") {
+        Button("Open Workspace") {
             openMainWindow()
         }
 
-        Button("Command Palette (⌘K)") {
+        Button("Search Vault (⌘K)") {
             openMainWindow()
             appState.showCommandPalette = true
         }
 
-        Button("Ping All Docs") {
+        Button("Check Sources") {
             Task { await appState.pingAllSources() }
         }
         .disabled(appState.isPingingSources || appState.engine == nil)
 
-        Button(appState.isDeepIdle ? "Wake from Deep Idle" : "Enter Deep Idle (≤ 80 MB)") {
+        Button(appState.isDeepIdle ? "Wake Workspace" : "Enter Low-Memory Idle") {
             if appState.isDeepIdle {
                 openMainWindow()
             } else {

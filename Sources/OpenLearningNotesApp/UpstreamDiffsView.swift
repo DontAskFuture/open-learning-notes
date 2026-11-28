@@ -4,96 +4,78 @@ import SwiftUI
 
 struct UpstreamDiffsView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
     @State private var editedPrompts: [ULID: String] = [:]
     @State private var editedAnswers: [ULID: String] = [:]
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider()
+        let theme = ThemePalette.resolve(colorScheme)
 
+        VStack(spacing: 0) {
             if appState.staleArtifacts.isEmpty && appState.staleNotes.isEmpty {
-                emptyUpToDateView
+                emptyUpToDateView(theme: theme)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: 22) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Upstream Changes")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(theme.inkPrimary)
+                                Text("Review changed source passages before updating flashcards or notes.")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(theme.inkSecondary)
+                            }
+                            Spacer()
+                            Button {
+                                Task { await appState.simulateUpstreamDocEdit() }
+                            } label: {
+                                Label("Simulate Update", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(appState.isPingingSources)
+                        }
+
                         if !appState.staleArtifacts.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
-                                HStack {
-                                    Label("Stale Study Cards Pending Human Approval (\(appState.staleArtifacts.count))", systemImage: "rectangle.stack.badge.exclamationmark")
-                                        .font(.system(size: 14, weight: .bold))
-                                    Spacer()
-                                    Text("Cards are never silently overwritten — review evidence diff & choose FSRS impact")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
+                                Text("STUDY CARDS (\(appState.staleArtifacts.count))")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(theme.inkTertiary)
+                                    .tracking(0.6)
 
                                 ForEach(appState.staleArtifacts) { diff in
-                                    staleCardDiffView(diff)
+                                    staleCardDiffView(diff, theme: theme)
                                 }
                             }
                         }
 
                         if !appState.staleNotes.isEmpty {
                             VStack(alignment: .leading, spacing: 12) {
-                                Label("Notes Citing Mutated Passages (\(appState.staleNotes.count))", systemImage: "doc.text.magnifyingglass")
-                                    .font(.system(size: 14, weight: .bold))
+                                Text("NOTES (\(appState.staleNotes.count))")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(theme.inkTertiary)
+                                    .tracking(0.6)
 
                                 ForEach(appState.staleNotes) { noteDiff in
-                                    staleNoteDiffView(noteDiff)
+                                    staleNoteDiffView(noteDiff, theme: theme)
                                 }
                             }
                         }
                     }
-                    .padding(20)
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 20)
+                    .frame(maxWidth: 920)
+                    .frame(maxWidth: .infinity)
                 }
             }
         }
+        .background(theme.canvas)
     }
 
-    // MARK: - Header Bar
+    // MARK: - Equal-Height Side-by-Side Stale Flashcard Diff Card
 
-    private var headerBar: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(OLNTheme.staleIndigo)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Upstream Diffs · Ping Staleness Inbox")
-                    .font(.system(size: 15, weight: .bold))
-                Text("Surgical W3C 3-tier fuzzy re-anchoring isolates only cards and notes whose cited section drifted below 85% similarity.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-
-            Button {
-                Task { await appState.simulateUpstreamDocEdit() }
-            } label: {
-                Label("Simulate Upstream Doc Edit (Demo)", systemImage: "wand.and.stars")
-            }
-            .buttonStyle(.bordered)
-            .tint(OLNTheme.staleIndigo)
-            .controlSize(.small)
-            .disabled(appState.isPingingSources)
-
-            Button {
-                Task { await appState.pingAllSources() }
-            } label: {
-                Label("Ping All Docs", systemImage: "antenna.radiowaves.left.and.right")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(appState.isPingingSources)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(OLNTheme.cardBackground)
-    }
-
-    // MARK: - Stale Flashcard Side-by-Side Diff Card
-
-    private func staleCardDiffView(_ diff: StaleArtifactDiff) -> some View {
+    private func staleCardDiffView(_ diff: StaleArtifactDiff, theme: ThemePalette) -> some View {
         let itemID = diff.studyItem.id
         let patchDraft = appState.stalePatchDrafts[itemID]
         let isDrafting = appState.draftingPatchItemIDs.contains(itemID)
@@ -107,145 +89,142 @@ struct UpstreamDiffsView: View {
             set: { editedAnswers[itemID] = $0 }
         )
 
-        return SurfaceCard(padding: 16) {
+        return SurfaceCard(padding: 18, cornerRadius: 12) {
             VStack(alignment: .leading, spacing: 14) {
-                // Card & Source Metadata Strip
                 HStack(spacing: 8) {
-                    PillBadge(
-                        text: diff.anchor.anchorStatus == .sourceRemoved ? "Source Removed" : "Stale · Pending Review",
-                        systemImage: "exclamationmark.triangle.fill",
-                        tint: OLNTheme.staleIndigo,
-                        filled: true
-                    )
-                    PillBadge(
-                        text: "W3C Similarity \(OLNFormatters.percentage(diff.similarity))",
-                        tint: OLNTheme.consolidatingAmber
-                    )
-                    PillBadge(
-                        text: "Current FSRS S = \(String(format: "%.1fd", diff.studyItem.fsrs.stability))",
-                        tint: OLNTheme.pinnedTierBlue
-                    )
-                    Spacer()
-                    Text("\(diff.sourceTitle) § \(diff.headingPath)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    Text(diff.sourceTitle)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
                         .lineLimit(1)
+                    Text("·")
+                        .foregroundStyle(theme.inkTertiary)
+                    Text(diff.headingPath.components(separatedBy: " > ").last ?? diff.headingPath)
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.inkSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    SoftBadge(
+                        text: "\(OLNFormatters.percentage(diff.similarity)) match",
+                        ink: theme.amberInk,
+                        background: theme.amberBg
+                    )
+                    SoftBadge(
+                        text: "Stability \(String(format: "%.1fd", diff.studyItem.fsrs.stability))",
+                        ink: theme.slateInk,
+                        background: theme.slateBg
+                    )
                 }
 
-                // Side-by-Side Comparison: Previous Cited Passage vs Current Updated Section
+                // Equal-height side-by-side comparison
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "minus.circle.fill")
-                                .foregroundStyle(OLNTheme.fragileCoral)
-                                .font(.system(size: 11))
-                            Text("PREVIOUS CITED PASSAGE (snapshot at anchor time)")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(OLNTheme.fragileCoral)
-                        }
+                        Text("PREVIOUS")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.coralInk)
+                            .tracking(0.5)
                         Text(diff.previousQuoteExact)
                             .font(.system(size: 12.5))
-                            .lineSpacing(3.5)
+                            .foregroundStyle(theme.inkPrimary.opacity(0.92))
+                            .lineSpacing(4)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(12)
+                    .padding(13)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(OLNTheme.fragileCoral.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(theme.coralBg)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(OLNTheme.fragileCoral.opacity(0.30), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(theme.coralInk.opacity(0.22), lineWidth: 0.75)
                     )
 
                     VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(OLNTheme.masteredEmerald)
-                                .font(.system(size: 11))
-                            Text("CURRENT UPSTREAM SECTION")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(OLNTheme.masteredEmerald)
-                        }
+                        Text("CURRENT")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(theme.emeraldInk)
+                            .tracking(0.5)
                         Text(diff.currentSectionText)
                             .font(.system(size: 12.5))
-                            .lineSpacing(3.5)
+                            .foregroundStyle(theme.inkPrimary.opacity(0.92))
+                            .lineSpacing(4)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(12)
+                    .padding(13)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(OLNTheme.masteredEmerald.opacity(0.08))
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(theme.emeraldBg)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(OLNTheme.masteredEmerald.opacity(0.30), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(theme.emeraldInk.opacity(0.22), lineWidth: 0.75)
                     )
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
-                // AI Patch Banner if drafted
                 if let draft = patchDraft {
                     HStack(spacing: 8) {
                         Image(systemName: "sparkles")
-                            .foregroundStyle(OLNTheme.staleIndigo)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text("Proposed Patch (\(draft.patch.changeSeverity.rawValue))")
-                                    .font(.system(size: 12, weight: .bold))
-                                if draft.patch.recommendedSoftReset {
-                                    PillBadge(text: "Recommended: Soft Reset ≤ 3d", tint: OLNTheme.consolidatingAmber)
-                                }
-                                if draft.usedOfflineFallback {
-                                    PillBadge(text: "Offline Draft", tint: OLNTheme.unexploredSlate)
-                                }
-                            }
-                            Text(draft.patch.changeSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                            .foregroundStyle(theme.indigoInk)
+                        Text(draft.patch.changeSummary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.inkPrimary)
                         Spacer()
+                        if draft.patch.recommendedSoftReset {
+                            SoftBadge(text: "Soft reset recommended", ink: theme.amberInk, background: theme.amberBg)
+                        }
                     }
                     .padding(10)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(OLNTheme.staleIndigo.opacity(0.09))
+                            .fill(theme.indigoBg)
                     )
                 }
 
                 // Editable Card Prompt & Answer
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("FLASHCARD PROMPT (EDITABLE)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.tertiary)
+                    Text("Card Prompt")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
                     TextEditor(text: promptBinding)
                         .font(.system(size: 13))
-                        .frame(height: 54)
+                        .scrollContentBackground(.hidden)
+                        .padding(8)
+                        .frame(height: 56)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.editorSurface)
+                        )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.75)
                         )
 
-                    Text("FLASHCARD ANSWER (EDITABLE)")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.tertiary)
+                    Text("Card Answer")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.inkSecondary)
                     TextEditor(text: answerBinding)
                         .font(.system(size: 13))
+                        .scrollContentBackground(.hidden)
+                        .padding(8)
                         .frame(height: 68)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.editorSurface)
+                        )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.75)
                         )
                 }
 
                 Divider()
+                    .overlay(theme.border)
 
-                // Explicit Human-Gated Actions
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         Task {
                             await appState.draftStaleCardPatch(studyItemID: itemID)
@@ -259,16 +238,16 @@ struct UpstreamDiffsView: View {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
-                            Label("Draft Updated Card (~1 turn)", systemImage: "wand.and.stars")
+                            Label("Draft Update", systemImage: "wand.and.stars")
                         }
                     }
                     .buttonStyle(.bordered)
-                    .tint(OLNTheme.staleIndigo)
+                    .controlSize(.small)
                     .disabled(isDrafting)
 
                     Spacer()
 
-                    Button {
+                    Button("Keep Stability") {
                         let p = promptBinding.wrappedValue
                         let a = answerBinding.wrappedValue
                         Task {
@@ -281,12 +260,11 @@ struct UpstreamDiffsView: View {
                             editedPrompts.removeValue(forKey: itemID)
                             editedAnswers.removeValue(forKey: itemID)
                         }
-                    } label: {
-                        Label("Approve Minor Fix (Keep Stability)", systemImage: "checkmark.circle")
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
 
-                    Button {
+                    Button("Apply & Soft Reset") {
                         let p = promptBinding.wrappedValue
                         let a = answerBinding.wrappedValue
                         Task {
@@ -299,26 +277,28 @@ struct UpstreamDiffsView: View {
                             editedPrompts.removeValue(forKey: itemID)
                             editedAnswers.removeValue(forKey: itemID)
                         }
-                    } label: {
-                        Label("Approve Substantive Change (Soft Reset ≤ 3d)", systemImage: "arrow.counterclockwise.circle.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                    .tint(OLNTheme.staleIndigo)
+                    .controlSize(.small)
                 }
             }
         }
     }
 
-    // MARK: - Stale Note Side-by-Side Diff Card
+    // MARK: - Equal-Height Side-by-Side Stale Note Diff Card
 
-    private func staleNoteDiffView(_ noteDiff: StaleNoteDiff) -> some View {
-        SurfaceCard(padding: 15) {
-            VStack(alignment: .leading, spacing: 10) {
+    private func staleNoteDiffView(_ noteDiff: StaleNoteDiff, theme: ThemePalette) -> some View {
+        SurfaceCard(padding: 16, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    PillBadge(text: "Note Citation [^\(noteDiff.citationKey)]", tint: OLNTheme.userNotePurple)
-                    PillBadge(text: "Similarity \(OLNFormatters.percentage(noteDiff.similarity))", tint: OLNTheme.staleIndigo)
                     Text(noteDiff.note.title)
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                    SoftBadge(
+                        text: "\(OLNFormatters.percentage(noteDiff.similarity)) match",
+                        ink: theme.indigoInk,
+                        background: theme.indigoBg
+                    )
                     Spacer()
                     Button("Open Note") {
                         appState.selectedSection = .notes
@@ -327,7 +307,7 @@ struct UpstreamDiffsView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("Inspect Source") {
+                    Button("View Source") {
                         Task { await appState.inspectAnchor(anchorID: noteDiff.anchor.id, openInSheet: true) }
                     }
                     .buttonStyle(.bordered)
@@ -335,29 +315,34 @@ struct UpstreamDiffsView: View {
                 }
 
                 HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         Text("PREVIOUS QUOTE")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(OLNTheme.fragileCoral)
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.coralInk)
+                            .tracking(0.5)
                         Text(noteDiff.previousQuoteExact)
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.inkPrimary.opacity(0.9))
+                            .lineSpacing(3.5)
                     }
-                    .padding(10)
+                    .padding(11)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(OLNTheme.fragileCoral.opacity(0.07)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(theme.coralBg))
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("CURRENT SECTION (\(noteDiff.sourceTitle) § \(noteDiff.headingPath))")
-                            .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(OLNTheme.masteredEmerald)
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("CURRENT — \(noteDiff.sourceTitle)")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(theme.emeraldInk)
+                            .tracking(0.5)
+                            .lineLimit(1)
                         Text(noteDiff.currentSectionText)
                             .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.inkPrimary.opacity(0.9))
+                            .lineSpacing(3.5)
                     }
-                    .padding(10)
+                    .padding(11)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(RoundedRectangle(cornerRadius: 7).fill(OLNTheme.masteredEmerald.opacity(0.07)))
+                    .background(RoundedRectangle(cornerRadius: 8).fill(theme.emeraldBg))
                 }
                 .fixedSize(horizontal: false, vertical: true)
             }
@@ -366,25 +351,24 @@ struct UpstreamDiffsView: View {
 
     // MARK: - Empty State
 
-    private var emptyUpToDateView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "checkmark.shield.fill")
-                .font(.system(size: 40))
-                .foregroundStyle(OLNTheme.masteredEmerald)
-            Text("All Anchors & Study Items Are Fresh")
-                .font(.title3.bold())
-            Text("Zero stale cards or notes pending review. Click \"Simulate Upstream Doc Edit (Demo)\" to watch per-heading SHA-256 diffing and W3C fuzzy re-anchoring flag impacted items live.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
+    private func emptyUpToDateView(theme: ThemePalette) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 34))
+                .foregroundStyle(theme.emeraldInk)
+            Text("Everything is up to date")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
+            Text("No flashcards or notes need review after upstream documentation updates.")
+                .font(.system(size: 13))
+                .foregroundStyle(theme.inkSecondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 480)
-            Button {
+                .frame(maxWidth: 400)
+            Button("Simulate Upstream Update") {
                 Task { await appState.simulateUpstreamDocEdit() }
-            } label: {
-                Label("Simulate Upstream Doc Edit (Demo)", systemImage: "wand.and.stars")
             }
-            .buttonStyle(.borderedProminent)
-            .tint(OLNTheme.staleIndigo)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

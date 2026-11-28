@@ -4,25 +4,25 @@ import SwiftUI
 
 struct ReadingTriageView: View {
     @Bindable var appState: AppState
+    @Environment(\.colorScheme) private var colorScheme
 
     enum TriageFilter: String, CaseIterable, Identifiable {
-        case pending = "Pending Triage"
-        case savedLater = "Saved Later"
-        case promoted = "Promoted"
-        case dismissed = "Dismissed / Muted"
+        case pending = "Pending"
+        case savedLater = "Saved"
+        case promoted = "Added"
+        case dismissed = "Dismissed"
 
         var id: String { rawValue }
     }
 
+    @State private var filter: TriageFilter = .pending
+    @State private var selectedCandidateID: ULID?
+    @State private var showCrawlPopover: Bool = false
     @State private var seedURL: String = ""
     @State private var crawlMode: CrawlMode = .docTree
     @State private var maxDepth: Int = 1
     @State private var maxPages: Int = 20
     @State private var relevanceThreshold: Double = 0.55
-    @State private var filter: TriageFilter = .pending
-    @State private var selectedCandidateID: ULID?
-    @State private var showCrawlLog: Bool = false
-    @FocusState private var isSeedURLFocused: Bool
 
     private var filteredCandidates: [CrawlCandidate] {
         switch filter {
@@ -46,11 +46,33 @@ struct ReadingTriageView: View {
     }
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(spacing: 0) {
-            crawlLauncherHeader
-            Divider()
-            triageInboxBody
+            inboxToolbar(theme: theme)
+
+            if appState.isCrawling {
+                liveCrawlProgressBanner(theme: theme)
+                Divider().overlay(theme.border)
+            }
+
+            if filteredCandidates.isEmpty {
+                emptyState(theme: theme)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 12) {
+                        ForEach(filteredCandidates) { candidate in
+                            candidateCard(candidate, theme: theme)
+                        }
+                    }
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity)
+                }
+            }
         }
+        .background(theme.canvas)
         .onAppear {
             if selectedCandidateID == nil {
                 selectedCandidateID = filteredCandidates.first?.id
@@ -60,10 +82,9 @@ struct ReadingTriageView: View {
             if let current = selectedCandidateID, ids.contains(current) { return }
             selectedCandidateID = ids.first
         }
-        .background(triageKeyboardShortcuts)
         .focusable(interactions: .activate)
         .onKeyPress(characters: CharacterSet(charactersIn: "aplxmAPLXM")) { press in
-            guard !isSeedURLFocused, filter == .pending else { return .ignored }
+            guard !showCrawlPopover, filter == .pending else { return .ignored }
             switch press.characters.lowercased() {
             case "a":
                 triggerSelected(.promoteSupplemental)
@@ -86,384 +107,293 @@ struct ReadingTriageView: View {
         }
     }
 
-    // MARK: - Bounded Auto-Crawl Launcher Card
+    // MARK: - Clean Inbox Toolbar (Crawl Lives in a Clean Popover!)
 
-    private var crawlLauncherHeader: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Image(systemName: "network.badge.shield.half.filled")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(OLNTheme.supplementalTeal)
-                Text("Bounded Auto-Crawl & Reading Triage Inbox")
-                    .font(.system(size: 15, weight: .bold))
-                PillBadge(text: "0% RAG Leakage Quarantine", systemImage: "lock.shield", tint: OLNTheme.modeAShieldGreen)
-                PillBadge(text: "0 CLI Calls · Local Relevance Gate", tint: OLNTheme.pinnedTierBlue)
-                Spacer()
-            }
-
-            // Seed URL + Controls
-            HStack(spacing: 10) {
-                TextField(
-                    "Seed URL to crawl or capture (respects robots.txt, <= 1 req/s/host)...",
-                    text: $seedURL,
-                    prompt: Text("https://docs.swift.org/swift-book/documentation/the-swift-programming-language/")
-                )
-                .textFieldStyle(.roundedBorder)
-                .focused($isSeedURLFocused)
-
-                if appState.isCrawling {
+    private func inboxToolbar(theme: ThemePalette) -> some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 4) {
+                ForEach(TriageFilter.allCases) { f in
+                    let isSelected = filter == f
                     Button {
-                        appState.cancelAutoCrawl()
+                        filter = f
                     } label: {
-                        Label("Stop Crawl", systemImage: "stop.fill")
+                        Text(f.rawValue)
+                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? theme.card : Color.clear)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(isSelected ? theme.border : Color.clear, lineWidth: 0.75)
+                            )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(OLNTheme.fragileCoral)
-                } else {
-                    Button {
-                        appState.startAutoCrawl(
-                            seedURL: seedURL,
-                            mode: crawlMode,
-                            maxDepth: maxDepth,
-                            maxPages: maxPages,
-                            relevanceThreshold: relevanceThreshold
-                        )
-                    } label: {
-                        Label("Start Bounded Crawl", systemImage: "play.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(seedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                    Button {
-                        let url = seedURL
-                        Task { await appState.captureInboxURL(urlString: url) }
-                    } label: {
-                        Label("Capture URL", systemImage: "tray.and.arrow.down")
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(seedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    .help("Capture a single URL directly into quarantined Reading Triage")
+                    .buttonStyle(.plain)
                 }
             }
 
-            HStack(spacing: 16) {
+            Spacer()
+
+            if appState.isCrawling {
+                Button {
+                    appState.cancelAutoCrawl()
+                } label: {
+                    Label("Stop Crawl", systemImage: "stop.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(OLNTheme.fragileCoral)
+                .controlSize(.small)
+            } else {
+                Button {
+                    showCrawlPopover = true
+                } label: {
+                    Label("Auto-Crawl…", systemImage: "globe.badge.chevron.backward")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .popover(isPresented: $showCrawlPopover, arrowEdge: .bottom) {
+                    crawlPopoverContent(theme: theme)
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 868)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func crawlPopoverContent(theme: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Capture or Crawl URL")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(theme.inkPrimary)
+                Text("Discovered pages stay in your Inbox until you promote them to your Library.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.inkSecondary)
+            }
+
+            TextField("https://docs.swift.org/...", text: $seedURL)
+                .textFieldStyle(.roundedBorder)
+
+            HStack(spacing: 12) {
                 Picker("Mode", selection: $crawlMode) {
                     Text("Doc Tree").tag(CrawlMode.docTree)
                     Text("Sitemap").tag(CrawlMode.sitemap)
                     Text("RSS / Atom").tag(CrawlMode.rssFeed)
                     Text("Single URL").tag(CrawlMode.singleURL)
                 }
-                .frame(width: 175)
                 .controlSize(.small)
 
-                Stepper("Depth: \(maxDepth) (cap 2)", value: $maxDepth, in: 1...CrawlJob.hardCapMaxDepth)
-                    .font(.caption)
+                Stepper("Depth: \(maxDepth)", value: $maxDepth, in: 1...CrawlJob.hardCapMaxDepth)
+                    .font(.system(size: 11.5))
                     .controlSize(.small)
+            }
 
-                Stepper("Max Pages: \(maxPages)", value: $maxPages, in: 5...CrawlJob.hardCapMaxPages, step: 5)
-                    .font(.caption)
+            HStack(spacing: 12) {
+                Stepper("Max pages: \(maxPages)", value: $maxPages, in: 5...CrawlJob.hardCapMaxPages, step: 5)
+                    .font(.system(size: 11.5))
                     .controlSize(.small)
 
                 HStack(spacing: 6) {
-                    Text("Relevance τ = \(String(format: "%.2f", relevanceThreshold))")
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    Text("Min match \(OLNFormatters.percentage(relevanceThreshold))")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.inkSecondary)
                     Slider(value: $relevanceThreshold, in: 0.25...0.85, step: 0.05)
-                        .frame(width: 110)
+                        .frame(width: 90)
                         .controlSize(.small)
-                }
-
-                Spacer()
-
-                if !appState.crawlEventLog.isEmpty {
-                    Button(showCrawlLog ? "Hide Crawl Log" : "Crawl Log (\(appState.crawlEventLog.count))") {
-                        showCrawlLog.toggle()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.caption)
-                    .foregroundStyle(Color.accentColor)
                 }
             }
 
-            // Live Crawl Streaming Progress
-            if appState.isCrawling || showCrawlLog {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 10) {
-                        if appState.isCrawling {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                        Text("Fetched: \(appState.crawlPagesFetched)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        Text("Staged: \(appState.crawlPagesStaged)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(OLNTheme.masteredEmerald)
-                        Text("Filtered (< τ): \(appState.crawlPagesFiltered)")
-                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        if let currentURL = appState.crawlCurrentURL, appState.isCrawling {
-                            Text(currentURL)
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        Spacer()
-                    }
-
-                    if showCrawlLog && !appState.crawlEventLog.isEmpty {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 3) {
-                                ForEach(Array(appState.crawlEventLog.enumerated()), id: \.offset) { _, line in
-                                    Text(line)
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                            }
-                        }
-                        .frame(maxHeight: 88)
-                    }
+            HStack(spacing: 8) {
+                Button("Capture Single Page") {
+                    let url = seedURL
+                    showCrawlPopover = false
+                    Task { await appState.captureInboxURL(urlString: url) }
                 }
-                .padding(10)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(OLNTheme.editorBackground)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(OLNTheme.subtleBorder, lineWidth: 0.75)
-                )
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(seedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                Spacer()
+
+                Button("Start Crawl") {
+                    let url = seedURL
+                    showCrawlPopover = false
+                    appState.startAutoCrawl(
+                        seedURL: url,
+                        mode: crawlMode,
+                        maxDepth: maxDepth,
+                        maxPages: maxPages,
+                        relevanceThreshold: relevanceThreshold
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(seedURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
         .padding(16)
-        .background(OLNTheme.cardBackground)
+        .frame(width: 400)
+        .background(theme.card)
     }
 
-    // MARK: - Quarantined Candidate Inbox
-
-    private var triageInboxBody: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Picker("Filter", selection: $filter) {
-                    ForEach(TriageFilter.allCases) { f in
-                        Text(f.rawValue).tag(f)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 440)
-
-                Spacer()
-
-                if filter == .pending && !filteredCandidates.isEmpty {
-                    HStack(spacing: 8) {
-                        Text("Keyboard Triage:")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        shortcutLegend("A", "Supplemental")
-                        shortcutLegend("P", "Pin")
-                        shortcutLegend("L", "Later")
-                        shortcutLegend("X", "Dismiss")
-                        shortcutLegend("M", "Mute")
-                    }
-                }
+    private func liveCrawlProgressBanner(theme: ThemePalette) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Crawling: \(appState.crawlPagesFetched) fetched · \(appState.crawlPagesStaged) added")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.inkPrimary)
+            if let current = appState.crawlCurrentURL {
+                Text(current)
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.inkTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(OLNTheme.windowBackground)
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 8)
+        .background(theme.blueBg)
+    }
 
-            Divider()
+    // MARK: - Candidate Card
 
-            if filteredCandidates.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "tray")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.tertiary)
-                    Text(filter == .pending ? "Reading Triage Inbox Clear" : "No Items in \(filter.rawValue)")
-                        .font(.headline)
-                    Text("Crawled pages and mobile captures land here in quarantine and remain invisible to Q&A RAG until you promote them.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(spacing: 12) {
-                        ForEach(filteredCandidates) { candidate in
-                            candidateCard(candidate)
+    private func candidateCard(_ candidate: CrawlCandidate, theme: ThemePalette) -> some View {
+        let isSelected = selectedCandidateID == candidate.id
+        let relevanceTint = candidate.relevanceScore >= 0.80
+            ? (theme.emeraldInk, theme.emeraldBg)
+            : (candidate.relevanceScore >= 0.60 ? (theme.blueInk, theme.blueBg) : (theme.amberInk, theme.amberBg))
+
+        return SurfaceCard(padding: 16, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(candidate.title)
+                            .font(.system(size: 14.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                            .lineLimit(2)
+
+                        HStack(spacing: 6) {
+                            Text(OLNFormatters.shortHost(from: candidate.canonicalURL))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.inkTertiary)
+                            Text("·")
+                                .foregroundStyle(theme.inkTertiary)
+                            Text("\(candidate.wordCount) words")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.inkTertiary)
                         }
                     }
-                    .padding(16)
+
+                    Spacer(minLength: 8)
+
+                    SoftBadge(
+                        text: "\(OLNFormatters.percentage(candidate.relevanceScore)) match",
+                        ink: relevanceTint.0,
+                        background: relevanceTint.1
+                    )
                 }
-            }
-        }
-    }
 
-    private func candidateCard(_ candidate: CrawlCandidate) -> some View {
-        let isSelected = selectedCandidateID == candidate.id
-        let relevanceColor: Color = candidate.relevanceScore >= 0.80
-            ? OLNTheme.masteredEmerald
-            : (candidate.relevanceScore >= 0.60 ? OLNTheme.pinnedTierBlue : OLNTheme.consolidatingAmber)
+                if !candidate.snippet.isEmpty {
+                    Text(candidate.snippet)
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.inkSecondary)
+                        .lineSpacing(3.5)
+                        .lineLimit(2)
+                }
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
+                if let manualReason = candidate.needsManualCaptureReason {
                     HStack(spacing: 6) {
-                        Text(candidate.title)
-                            .font(.system(size: 14.5, weight: .bold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                        Spacer(minLength: 8)
-                    }
-
-                    Text(candidate.canonicalURL)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                // Local Relevance Score Bar
-                VStack(alignment: .trailing, spacing: 4) {
-                    HStack(spacing: 5) {
-                        Text("Relevance")
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(.secondary)
-                        Text(OLNFormatters.percentage(candidate.relevanceScore))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(relevanceColor)
-                    }
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(Color(nsColor: .quaternaryLabelColor).opacity(0.3))
-                            .frame(width: 110, height: 6)
-                        Capsule()
-                            .fill(relevanceColor)
-                            .frame(width: max(6, 110 * CGFloat(min(max(candidate.relevanceScore, 0), 1))), height: 6)
+                        Image(systemName: "hand.raised")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.coralInk)
+                        Text("Manual capture required: \(manualReason)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.coralInk)
                     }
                 }
-            }
 
-            if !candidate.snippet.isEmpty {
-                Text(candidate.snippet)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(3)
-            }
-
-            if let manualReason = candidate.needsManualCaptureReason {
-                HStack(spacing: 6) {
-                    Image(systemName: "hand.raised.fill")
-                        .foregroundStyle(OLNTheme.fragileCoral)
-                    Text("Manual capture required (hard-stopped on anti-bot/gate): \(manualReason)")
-                        .font(.caption)
-                        .foregroundStyle(OLNTheme.fragileCoral)
-                }
-            }
-
-            // Metadata badges + Matched Concept Tags
-            HStack(spacing: 6) {
-                PillBadge(
-                    text: "\(candidate.wordCount) words",
-                    systemImage: "text.word.spacing",
-                    tint: OLNTheme.unexploredSlate
-                )
-                PillBadge(
-                    text: "SimHash \(OLNFormatters.simHashHex(candidate.simhash64))",
-                    systemImage: "number",
-                    tint: OLNTheme.unexploredSlate
-                )
-                PillBadge(
-                    text: "Tier \(candidate.extractionTier.rawValue)",
-                    tint: OLNTheme.supplementalTeal
-                )
-
-                ForEach(candidate.matchedConceptIDs, id: \.self) { cid in
-                    if let name = conceptNameByID[cid] {
-                        PillBadge(text: name, systemImage: "tag.fill", tint: OLNTheme.pinnedTierBlue)
+                // Concept Tags
+                let matchedNames = candidate.matchedConceptIDs.compactMap { conceptNameByID[$0] }
+                if !matchedNames.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(matchedNames, id: \.self) { name in
+                            SoftBadge(text: name, ink: theme.slateInk, background: theme.slateBg)
+                        }
                     }
                 }
-                Spacer()
-            }
 
-            Divider()
+                Divider()
+                    .overlay(theme.border)
 
-            // Crisp Triage Buttons (with Keycap hints)
-            HStack(spacing: 8) {
-                Button {
-                    Task { await appState.triageCandidate(candidate.id, action: .promoteSupplemental) }
-                } label: {
-                    HStack(spacing: 5) {
-                        KeycapBadge("A")
-                        Text("Promote Supplemental")
+                // Clean Action Row
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await appState.triageCandidate(candidate.id, action: .promoteSupplemental) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("Add to Library")
+                            KeycapBadge("A")
+                        }
                     }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(OLNTheme.supplementalTeal)
-                .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
 
-                Button {
-                    Task { await appState.triageCandidate(candidate.id, action: .promotePinned) }
-                } label: {
-                    HStack(spacing: 5) {
-                        KeycapBadge("P")
-                        Text("Promote & Pin")
+                    Button {
+                        Task { await appState.triageCandidate(candidate.id, action: .promotePinned) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("Pin")
+                            KeycapBadge("P")
+                        }
                     }
-                }
-                .buttonStyle(.bordered)
-                .tint(OLNTheme.pinnedTierBlue)
-                .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
-                Button {
-                    Task { await appState.triageCandidate(candidate.id, action: .saveLater) }
-                } label: {
-                    HStack(spacing: 5) {
-                        KeycapBadge("L")
-                        Text("Later")
+                    Button {
+                        Task { await appState.triageCandidate(candidate.id, action: .saveLater) }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("Later")
+                            KeycapBadge("L")
+                        }
                     }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
 
-                Spacer()
+                    Spacer()
 
-                Button {
-                    Task { await appState.triageCandidate(candidate.id, action: .dismiss) }
-                } label: {
-                    HStack(spacing: 5) {
-                        KeycapBadge("X")
+                    Button {
+                        Task { await appState.triageCandidate(candidate.id, action: .dismiss) }
+                    } label: {
                         Text("Dismiss")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.inkSecondary)
                     }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                    .buttonStyle(.plain)
 
-                Button {
-                    Task { await appState.triageCandidate(candidate.id, action: .muteDomain) }
-                } label: {
-                    HStack(spacing: 5) {
-                        KeycapBadge("M")
-                        Text("Mute Domain")
+                    Button {
+                        Task { await appState.triageCandidate(candidate.id, action: .muteDomain) }
+                    } label: {
+                        Text("Mute")
+                            .font(.system(size: 12))
+                            .foregroundStyle(theme.coralInk)
                     }
+                    .buttonStyle(.plain)
+                    .padding(.leading, 6)
                 }
-                .buttonStyle(.bordered)
-                .tint(OLNTheme.fragileCoral)
-                .controlSize(.small)
             }
         }
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(OLNTheme.cardBackground)
-        )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    isSelected ? Color.accentColor.opacity(0.6) : OLNTheme.subtleBorder,
-                    lineWidth: isSelected ? 1.5 : 0.75
-                )
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? theme.accent.opacity(0.45) : Color.clear, lineWidth: 1.2)
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -471,32 +401,21 @@ struct ReadingTriageView: View {
         }
     }
 
-    private func shortcutLegend(_ key: String, _ label: String) -> some View {
-        HStack(spacing: 3) {
-            KeycapBadge(key)
-            Text(label)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.secondary)
+    private func emptyState(theme: ThemePalette) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: "tray")
+                .font(.system(size: 30))
+                .foregroundStyle(theme.inkTertiary)
+            Text(filter == .pending ? "Inbox is clear" : "No items in \(filter.rawValue)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
+            Text("Pages you crawl or capture land here for quick review before entering your Library.")
+                .font(.system(size: 12.5))
+                .foregroundStyle(theme.inkSecondary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 380)
         }
-    }
-
-    // Hidden keyboard action triggers for active selected candidate when focus isn't inside TextField
-    private var triageKeyboardShortcuts: some View {
-        Group {
-            Button("") { triggerSelected(.promoteSupplemental) }
-                .keyboardShortcut("a", modifiers: [.command, .option])
-            Button("") { triggerSelected(.promotePinned) }
-                .keyboardShortcut("p", modifiers: [.command, .control])
-            Button("") { triggerSelected(.saveLater) }
-                .keyboardShortcut("l", modifiers: [.command, .option])
-            Button("") { triggerSelected(.dismiss) }
-                .keyboardShortcut("x", modifiers: [.command, .option])
-            Button("") { triggerSelected(.muteDomain) }
-                .keyboardShortcut("m", modifiers: [.command, .option])
-        }
-        .frame(width: 0, height: 0)
-        .opacity(0)
-        .accessibilityHidden(true)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func triggerSelected(_ action: TriageActionDTO) {

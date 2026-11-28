@@ -7,9 +7,10 @@ struct IdentifiableCitation: Identifiable, Sendable {
     let citation: ResolvedCitation
 }
 
-// MARK: - Canonical Markdown Passage Reader with Exact Citation Highlighting
+// MARK: - Adaptive Canonical Markdown Passage Reader with Exact Citation Highlighting
 
 struct HighlightedMarkdownPassageView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let markdown: String
     var highlightQuote: String?
     var highlightHeadingPath: String?
@@ -23,49 +24,56 @@ struct HighlightedMarkdownPassageView: View {
     }
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
         let blocks = parseBlocks()
+
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 16) {
                     ForEach(blocks) { block in
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 7) {
                             if let heading = block.heading {
-                                HStack(spacing: 6) {
+                                HStack(spacing: 8) {
                                     Text(heading)
                                         .font(fontForHeadingLevel(block.headingLevel))
-                                        .foregroundStyle(.primary)
+                                        .foregroundStyle(theme.inkPrimary)
                                     if block.isHighlightedSection {
-                                        PillBadge(text: "Cited Section", systemImage: "bookmark.fill", tint: OLNTheme.staleIndigo)
+                                        SoftBadge(text: "Cited", ink: theme.indigoInk, background: theme.indigoBg)
                                     }
                                 }
-                                .padding(.top, block.headingLevel == 1 ? 4 : 8)
+                                .padding(.top, block.headingLevel == 1 ? 2 : 8)
                             }
 
                             if !block.body.isEmpty {
-                                Text(attributedBody(block.body))
-                                    .font(.system(size: 13.5))
-                                    .lineSpacing(4)
+                                Text(attributedBody(block.body, theme: theme))
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(theme.inkPrimary.opacity(0.92))
+                                    .lineSpacing(5.5)
                                     .textSelection(.enabled)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
-                        .padding(block.isHighlightedSection ? 12 : 4)
+                        .padding(block.isHighlightedSection ? 14 : 2)
                         .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(block.isHighlightedSection ? OLNTheme.staleIndigo.opacity(0.08) : Color.clear)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(block.isHighlightedSection ? theme.indigoBg.opacity(theme.isDark ? 0.55 : 0.65) : Color.clear)
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(
-                                    block.isHighlightedSection ? OLNTheme.staleIndigo.opacity(0.35) : Color.clear,
-                                    lineWidth: 1
+                                    block.isHighlightedSection ? theme.indigoInk.opacity(0.28) : Color.clear,
+                                    lineWidth: 0.9
                                 )
                         )
                         .id(block.id)
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 22)
+                .frame(maxWidth: 740, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .background(theme.editorSurface)
             .onAppear {
                 scrollToTarget(proxy: proxy, blocks: blocks)
             }
@@ -90,19 +98,18 @@ struct HighlightedMarkdownPassageView: View {
     private func fontForHeadingLevel(_ level: Int) -> Font {
         switch level {
         case 1: return .system(size: 20, weight: .bold)
-        case 2: return .system(size: 16, weight: .bold)
-        default: return .system(size: 14, weight: .semibold)
+        case 2: return .system(size: 16.5, weight: .semibold)
+        default: return .system(size: 14.5, weight: .semibold)
         }
     }
 
-    private func attributedBody(_ text: String) -> AttributedString {
+    private func attributedBody(_ text: String, theme: ThemePalette) -> AttributedString {
         var attributed = AttributedString(text)
         guard let rawQuote = highlightQuote?.trimmingCharacters(in: .whitespacesAndNewlines),
               !rawQuote.isEmpty else {
             return attributed
         }
 
-        // Exact match first, then first sentence / 90-char probe
         let candidates = [
             rawQuote,
             rawQuote.components(separatedBy: "\n").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
@@ -111,9 +118,10 @@ struct HighlightedMarkdownPassageView: View {
 
         for needle in candidates {
             if let range = attributed.range(of: needle, options: [.caseInsensitive]) {
-                attributed[range].backgroundColor = OLNTheme.consolidatingAmber.opacity(0.32)
+                attributed[range].backgroundColor = theme.amberBg
+                attributed[range].foregroundColor = theme.inkPrimary
                 attributed[range].underlineStyle = .single
-                attributed[range].underlineColor = NSColor.systemOrange
+                attributed[range].underlineColor = NSColor(theme.amberInk)
                 break
             }
         }
@@ -169,81 +177,91 @@ struct HighlightedMarkdownPassageView: View {
     }
 }
 
-// MARK: - Side-by-Side Source Inspector Pane (Used in Grounded Q&A)
+// MARK: - Side-by-Side Source Inspector Pane
 
 struct SourceInspectorPane: View {
     let citation: ResolvedCitation
     @Bindable var appState: AppState
     let onClose: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var pdfData: Data?
 
     var body: some View {
+        let theme = ThemePalette.resolve(colorScheme)
+
         VStack(spacing: 0) {
-            // Header
+            // Clean Header
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        PillBadge(
+                        SoftBadge(
                             text: OLNTheme.badgeTitle(for: citation.trustTier),
-                            tint: OLNTheme.color(for: citation.trustTier)
+                            ink: citation.trustTier == .pinnedAuthoritative ? theme.blueInk : theme.tealInk,
+                            background: citation.trustTier == .pinnedAuthoritative ? theme.blueBg : theme.tealBg
                         )
                         if citation.anchorStatus.requiresReview {
-                            PillBadge(text: "Stale Anchor", systemImage: "exclamationmark.triangle.fill", tint: OLNTheme.staleIndigo, filled: true)
-                        } else {
-                            PillBadge(text: "Verified Span", systemImage: "checkmark.seal.fill", tint: OLNTheme.masteredEmerald)
+                            SoftBadge(text: "Updated upstream", ink: theme.indigoInk, background: theme.indigoBg)
                         }
                         if let page = citation.pageNumber {
-                            PillBadge(text: "p. \(page)", tint: OLNTheme.unexploredSlate)
+                            SoftBadge(text: "p. \(page)", ink: theme.slateInk, background: theme.slateBg)
                         }
                     }
 
                     Text(citation.sourceTitle)
-                        .font(.system(size: 14, weight: .bold))
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
                         .lineLimit(2)
 
                     Text(citation.headingPath)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.inkSecondary)
                         .lineLimit(1)
                 }
 
                 Spacer()
 
                 Button(action: onClose) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundStyle(.secondary)
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(theme.cardMuted))
                 }
                 .buttonStyle(.plain)
             }
             .padding(14)
-            .background(OLNTheme.cardBackground)
+            .background(theme.card)
 
             Divider()
+                .overlay(theme.border)
 
-            // Highlighted Verbatim Quote Banner
-            VStack(alignment: .leading, spacing: 6) {
-                Text("VERBATIM SUPPORTING PASSAGE")
-                    .font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(.secondary)
+            // Verbatim Supporting Quote
+            VStack(alignment: .leading, spacing: 5) {
+                Text("CITED EXCERPT")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(theme.amberInk)
+                    .tracking(0.5)
                 Text("“\(citation.excerpt)”")
                     .font(.system(size: 12.5))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(theme.inkPrimary)
+                    .lineSpacing(3.5)
                     .textSelection(.enabled)
                     .lineLimit(5)
             }
-            .padding(12)
+            .padding(13)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(OLNTheme.consolidatingAmber.opacity(0.10))
+            .background(theme.amberBg.opacity(theme.isDark ? 0.55 : 0.75))
 
             Divider()
+                .overlay(theme.border)
 
-            // Body: PDFView or Canonical Markdown Reader scrolled to span
+            // Body: PDFView or Markdown Passage Reader
             if citation.sourceType == .pdf, let pdfData {
                 PDFKitView(
                     data: pdfData,
                     targetPageNumber: citation.pageNumber,
-                    highlightQuote: citation.excerpt
+                    highlightQuote: citation.excerpt,
+                    colorScheme: colorScheme
                 )
             } else {
                 HighlightedMarkdownPassageView(
@@ -251,12 +269,12 @@ struct SourceInspectorPane: View {
                     highlightQuote: citation.excerpt,
                     highlightHeadingPath: citation.headingPath
                 )
-                .background(OLNTheme.editorBackground)
             }
 
             Divider()
+                .overlay(theme.border)
 
-            // Footer actions
+            // Footer Actions
             HStack(spacing: 8) {
                 if citation.trustTier != .userNote {
                     Button {
@@ -268,7 +286,7 @@ struct SourceInspectorPane: View {
                             )
                         }
                     } label: {
-                        Label("Clip to Note", systemImage: "paperclip")
+                        Label("Save to Note", systemImage: "square.and.pencil")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -276,19 +294,16 @@ struct SourceInspectorPane: View {
                     Button {
                         Task { await appState.jumpToSourceReader(citation: citation) }
                     } label: {
-                        Label("Open in Reader", systemImage: "arrow.up.right.square")
+                        Label("Open in Library", systemImage: "arrow.up.right.square")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                 }
                 Spacer()
-                Text("chars \(citation.charStart)–\(citation.charEnd)")
-                    .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(.tertiary)
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(OLNTheme.cardBackground)
+            .background(theme.card)
         }
         .task(id: citation.snapshotID) {
             if citation.sourceType == .pdf, let engine = appState.engine {
@@ -303,7 +318,7 @@ struct SourceInspectorPane: View {
     }
 }
 
-// MARK: - Modal Sheet Wrapper (Used from Notes, Study Hub & Command Palette)
+// MARK: - Modal Sheet Wrapper
 
 struct SourceInspectorSheet: View {
     let citation: ResolvedCitation

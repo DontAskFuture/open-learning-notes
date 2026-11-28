@@ -19,7 +19,11 @@ enum WindowSnapshotter {
             )
         }
 
-        // Ensure layout and display passes are fully flushed before rasterization
+        // Keep window appearance synchronized with NSApp.appearance for --theme light/dark captures
+        if let appAppearance = NSApp.appearance {
+            window.appearance = appAppearance
+        }
+
         window.displayIfNeeded()
         let rootView = window.contentView?.superview ?? window.contentView
         guard let targetView = rootView else {
@@ -49,12 +53,14 @@ enum WindowSnapshotter {
             )
         }
 
-        // Rasterize live AppKit + SwiftUI view hierarchy into the bitmap rep
         targetView.cacheDisplay(in: bounds, to: rep)
 
-        // If an attached sheet (e.g. Settings or Command Palette) is active, composite it centered on top
+        // Composite any attached modal sheet (e.g., Settings or Command Palette) centered on top
         if let sheet = window.attachedSheet,
            let sheetView = sheet.contentView?.superview ?? sheet.contentView {
+            if let appAppearance = NSApp.appearance {
+                sheet.appearance = appAppearance
+            }
             sheetView.layoutSubtreeIfNeeded()
             sheetView.displayIfNeeded()
             let sheetBounds = sheetView.bounds
@@ -64,8 +70,7 @@ enum WindowSnapshotter {
                 if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
                     NSGraphicsContext.saveGraphicsState()
                     NSGraphicsContext.current = ctx
-                    // Subtle modal dim scrim
-                    NSColor.black.withAlphaComponent(0.22).setFill()
+                    NSColor.black.withAlphaComponent(0.24).setFill()
                     bounds.fill()
                     let originX = (bounds.width - sheetBounds.width) / 2.0
                     let originY = (bounds.height - sheetBounds.height) / 2.0
