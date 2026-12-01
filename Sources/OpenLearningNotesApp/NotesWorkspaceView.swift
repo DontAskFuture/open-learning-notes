@@ -16,6 +16,7 @@ struct NotesWorkspaceView: View {
     @State private var wikilinkQuery: String = ""
     @State private var hoveredAnchorID: ULID?
     @State private var showRightInspector: Bool = true
+    @State private var isHoveringNotesMic: Bool = false
 
     private var filteredNotes: [Note] {
         let q = noteSearchFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -293,12 +294,12 @@ struct NotesWorkspaceView: View {
                         citationStrip(doc: doc, theme: theme)
                     }
 
-                    if let deniedPane = appState.speechDictation.deniedPermissionPane {
+                    if let deniedKind = appState.speechDictation.permissionDeniedKind {
                         DictationPermissionHintBar(
-                            pane: deniedPane,
+                            kind: deniedKind,
                             theme: theme,
                             onOpenSettings: {
-                                appState.speechDictation.openPrivacySettings(for: deniedPane)
+                                appState.speechDictation.openPrivacySettings(for: deniedKind)
                             },
                             onDismiss: {
                                 appState.speechDictation.dismissPermissionNotice()
@@ -347,49 +348,109 @@ struct NotesWorkspaceView: View {
 
     @ViewBuilder
     private func notesDictationButton(theme: ThemePalette) -> some View {
-        let isActive = appState.speechDictation.isActive(for: .notesEditor)
+        let phase = appState.speechDictation.phase(for: .notesEditor)
 
-        if isActive {
-            Button {
-                appState.toggleNotesDictation()
-            } label: {
-                HStack(spacing: 5.5) {
-                    DictationWaveformBars(
-                        level: appState.speechDictation.audioLevel,
-                        tint: theme.coralInk,
-                        maxHeight: 10,
-                        barWidth: 2.0
-                    )
-                    Text("Listening…")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.coralInk)
-                        .lineLimit(1)
-                    DictationPulsingStopDot(size: 15)
-                }
-                .padding(.leading, 8)
-                .padding(.trailing, 3.5)
-                .frame(height: 24)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.coralBg)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(OLNTheme.fragileCoral.opacity(0.45), lineWidth: 0.75)
-                )
-            }
-            .buttonStyle(.plain)
-            .help("Stop voice dictation (⇧⌘D)")
-        } else {
+        switch phase {
+        case .idle:
             Button {
                 appState.toggleNotesDictation()
             } label: {
                 Image(systemName: "mic")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(isHoveringNotesMic ? theme.inkPrimary : theme.inkSecondary)
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(isHoveringNotesMic ? theme.hoverRow : theme.cardMuted.opacity(0.75))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(theme.border, lineWidth: 0.7)
+                    )
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("Dictate into note (⇧⌘D)")
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHoveringNotesMic = hovering
+            }
+            .help("Voice dictation (⇧⌘D) — local Whisper + agent polish")
+
+        case .recording:
+            HStack(spacing: 4) {
+                Button {
+                    appState.toggleNotesDictation()
+                } label: {
+                    HStack(spacing: 5) {
+                        DictationWaveformBars(
+                            level: appState.speechDictation.audioLevel,
+                            tint: theme.coralInk,
+                            maxHeight: 10,
+                            barWidth: 2.0
+                        )
+                        Text("Stop")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.coralInk)
+                            .lineLimit(1)
+                        DictationPulsingStopDot(size: 15)
+                    }
+                    .padding(.leading, 8)
+                    .padding(.trailing, 3.5)
+                    .frame(height: 24)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.coralBg)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(OLNTheme.fragileCoral.opacity(0.45), lineWidth: 0.75)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Stop and transcribe (⇧⌘D)")
+
+                Button {
+                    appState.speechDictation.cancel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 20, height: 20)
+                        .background(
+                            Circle()
+                                .fill(theme.cardMuted)
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(theme.border, lineWidth: 0.7)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Cancel recording")
+            }
+
+        case .transcribing, .polishing:
+            let isPolishing = (phase == .polishing)
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(isPolishing ? "Polishing…" : "Transcribing…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isPolishing ? theme.accent : theme.inkSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 24)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isPolishing ? theme.accentSoft : theme.cardMuted)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isPolishing ? theme.accent.opacity(0.32) : theme.border,
+                        lineWidth: 0.75
+                    )
+            )
+            .help(isPolishing ? "Polishing grammar & project terminology…" : "Transcribing recorded audio…")
         }
     }
 

@@ -1,26 +1,31 @@
 import AppKit
 import AVFoundation
+import CoreEngine
 import Foundation
 import Observation
 import os
-import Speech
 import SwiftUI
 
-// MARK: - Dictation Target & Error Types
+// MARK: - Dictation Target, Phase & Permission Types
 
 enum DictationTarget: Equatable, Sendable {
     case chatComposer
     case notesEditor
 }
 
-enum DictationPermissionPane: Equatable, Sendable {
+enum DictationPhase: Equatable, Sendable {
+    case idle
+    case recording
+    case transcribing
+    case polishing
+}
+
+enum DictationPermissionKind: Equatable, Sendable {
     case microphone
-    case speechRecognition
 
     var title: String {
         switch self {
         case .microphone: return "Microphone"
-        case .speechRecognition: return "Speech Recognition"
         }
     }
 
@@ -28,70 +33,162 @@ enum DictationPermissionPane: Equatable, Sendable {
         switch self {
         case .microphone:
             return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
-        case .speechRecognition:
-            return URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition")
         }
     }
 }
 
 enum DictationError: LocalizedError, Sendable {
     case microphoneDenied
-    case speechRecognitionDenied
-    case speechRecognitionRestricted
-    case recognizerUnavailable
     case invalidAudioInputFormat
+    case converterCreationFailed
+    case audioFileCreationFailed(String)
     case audioEngineFailed(String)
+    case recordingEmpty
 
     var errorDescription: String? {
         switch self {
         case .microphoneDenied:
             return "Microphone access is denied. Enable Open Learning Notes in System Settings → Privacy & Security → Microphone."
-        case .speechRecognitionDenied:
-            return "Speech Recognition access is denied. Enable Open Learning Notes in System Settings → Privacy & Security → Speech Recognition."
-        case .speechRecognitionRestricted:
-            return "Speech Recognition is restricted on this Mac by system policy."
-        case .recognizerUnavailable:
-            return "Apple Speech Recognition is currently unavailable for your system locale."
         case .invalidAudioInputFormat:
             return "No active audio input device was detected. Connect or select a microphone in System Settings."
+        case .converterCreationFailed:
+            return "Could not configure 16 kHz mono audio converter for the current microphone."
+        case .audioFileCreationFailed(let detail):
+            return "Could not create temporary recording file: \(detail)"
         case .audioEngineFailed(let detail):
             return "Could not start microphone capture: \(detail)"
+        case .recordingEmpty:
+            return "No audio was captured. Speak closer to the microphone and try again."
         }
     }
 
-    var permissionPane: DictationPermissionPane? {
+    var permissionKind: DictationPermissionKind? {
         switch self {
         case .microphoneDenied:
             return .microphone
-        case .speechRecognitionDenied:
-            return .speechRecognition
         default:
             return nil
         }
     }
 }
 
-// MARK: - Real-Time Audio Thread Sink (Nonisolated, Swift 6 Sendable)
+// MARK: - Real-Time Audio Thread WAV Recorder & RMS Sink (Nonisolated, Swift 6 Sendable)
 
-/// Receives `AVAudioPCMBuffer` callbacks directly on CoreAudio's real-time render thread,
-/// forwards audio to `SFSpeechAudioBufferRecognitionRequest` (thread-safe per Apple docs),
-/// and throttles normalized RMS level updates (~20 Hz) before hopping to `@MainActor`.
-private final class DictationAudioBufferSink: @unchecked Sendable {
-    private let request: SFSpeechAudioBufferRecognitionRequest
-    private let onLevel: @Sendable (Float) -> Void
-    private let lastDispatchLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
-    private let minIntervalNanoseconds: UInt64 = 50_000_000 // ~20 Hz UI updates
-
-    init(
-        request: SFSpeechAudioBufferRecognitionRequest,
-        onLevel: @escaping @Sendable (Float) -> Void
-    ) {
-        self.request = request
-        self.onLevel = onLevel
+/// Captures live `AVAudioPCMBuffer` callbacks on CoreAudio's real-time render thread,
+/// resamples/downmixes into 16 kHz mono 16-bit signed linear PCM `.wav`, and throttles
+/// smoothed RMS amplitude updates (~20 Hz) with zero `@MainActor` access on the audio thread.
+private final class VoiceWAVRecorderSink: @unchecked Sendable {
+    private struct RecorderState {
+        var audioFile: AVAudioFile?
+        let converter: AVAudioConverter
+        let inputFormat: AVAudioFormat
+        let targetFormat: AVAudioFormat
+        var isClosed: Bool = false
+        var writtenFrames: Int64 = 0
+        var lastWriteError: String?
     }
 
-    func process(_ buffer: AVAudioPCMBuffer) {
-        request.append(buffer)
+    private let stateLock: OSAllocatedUnfairLock<RecorderState>
+    private let lastDispatchLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
+    private let onLevel: @Sendable (Float) -> Void
+    private let minIntervalNanoseconds: UInt64 = 50_000_000 // ~20 Hz UI updates
+
+    static let targetSampleRate: Double = 16_000.0
+
+    init(
+        wavURL: URL,
+        inputFormat: AVAudioFormat,
+        onLevel: @escaping @Sendable (Float) -> Void
+    ) throws {
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: Self.targetSampleRate,
+            channels: 1,
+            interleaved: true
+        ) else {
+            throw DictationError.converterCreationFailed
+        }
+
+        guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            throw DictationError.converterCreationFailed
+        }
+
+        let wavSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: Self.targetSampleRate,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+
+        let audioFile: AVAudioFile
+        do {
+            audioFile = try AVAudioFile(
+                forWriting: wavURL,
+                settings: wavSettings,
+                commonFormat: .pcmFormatInt16,
+                interleaved: true
+            )
+        } catch {
+            throw DictationError.audioFileCreationFailed(error.localizedDescription)
+        }
+
+        self.onLevel = onLevel
+        self.stateLock = OSAllocatedUnfairLock(
+            uncheckedState: RecorderState(
+                audioFile: audioFile,
+                converter: converter,
+                inputFormat: inputFormat,
+                targetFormat: targetFormat
+            )
+        )
+    }
+
+    func process(_ inputBuffer: AVAudioPCMBuffer) {
+        guard inputBuffer.frameLength > 0 else { return }
+
+        stateLock.withLockUnchecked { state in
+            guard !state.isClosed, let file = state.audioFile else { return }
+
+            let ratio = state.targetFormat.sampleRate / max(state.inputFormat.sampleRate, 1.0)
+            let estimatedFrames = Int(ceil(Double(inputBuffer.frameLength) * ratio)) + 64
+            let outputCapacity = AVAudioFrameCount(max(estimatedFrames, 512))
+
+            guard let outputBuffer = AVAudioPCMBuffer(
+                pcmFormat: state.targetFormat,
+                frameCapacity: outputCapacity
+            ) else {
+                return
+            }
+
+            var didProvideInput = false
+            var conversionError: NSError?
+            let status = state.converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+                if didProvideInput {
+                    outStatus.pointee = .noDataNow
+                    return nil
+                }
+                didProvideInput = true
+                outStatus.pointee = .haveData
+                return inputBuffer
+            }
+
+            if let conversionError {
+                state.lastWriteError = conversionError.localizedDescription
+                return
+            }
+
+            guard status != .error, outputBuffer.frameLength > 0 else { return }
+
+            do {
+                try file.write(from: outputBuffer)
+                state.writtenFrames += Int64(outputBuffer.frameLength)
+            } catch {
+                state.lastWriteError = error.localizedDescription
+            }
+        }
 
         let now = DispatchTime.now().uptimeNanoseconds
         let shouldDispatch: Bool = lastDispatchLock.withLockIfAvailable { lastSent in
@@ -103,26 +200,48 @@ private final class DictationAudioBufferSink: @unchecked Sendable {
         } ?? false
 
         guard shouldDispatch else { return }
-        let level = Self.computeNormalizedRMS(from: buffer)
+        let level = Self.computeNormalizedRMS(from: inputBuffer)
         onLevel(level)
+    }
+
+    /// Flushes and closes the underlying `AVAudioFile` synchronously so the WAV header is finalized
+    /// before Whisper / Direct API reads the file.
+    @discardableResult
+    func finish() -> (writtenFrames: Int64, writeError: String?) {
+        stateLock.withLockUnchecked { state in
+            state.isClosed = true
+            state.audioFile = nil
+            return (state.writtenFrames, state.lastWriteError)
+        }
     }
 
     private static func computeNormalizedRMS(from buffer: AVAudioPCMBuffer) -> Float {
         let frameLength = Int(buffer.frameLength)
-        guard frameLength > 0, let channelData = buffer.floatChannelData?[0] else {
-            return 0.0
-        }
+        guard frameLength > 0 else { return 0.0 }
 
-        // Stride by 2 for lightweight realtime calculation on 1024-sample buffers.
         let step = frameLength > 256 ? 2 : 1
         var sumSquares: Float = 0.0
         var sampleCount: Int = 0
-        var index = 0
-        while index < frameLength {
-            let sample = channelData[index]
-            sumSquares += sample * sample
-            sampleCount += 1
-            index += step
+
+        if let channelData = buffer.floatChannelData?[0] {
+            var index = 0
+            while index < frameLength {
+                let sample = channelData[index]
+                sumSquares += sample * sample
+                sampleCount += 1
+                index += step
+            }
+        } else if let int16Data = buffer.int16ChannelData?[0] {
+            let scale: Float = 1.0 / Float(Int16.max)
+            var index = 0
+            while index < frameLength {
+                let sample = Float(int16Data[index]) * scale
+                sumSquares += sample * sample
+                sampleCount += 1
+                index += step
+            }
+        } else {
+            return 0.0
         }
 
         guard sampleCount > 0 else { return 0.0 }
@@ -134,89 +253,355 @@ private final class DictationAudioBufferSink: @unchecked Sendable {
     }
 }
 
-private struct RecognitionCallbackSnapshot: Sendable {
-    let transcript: String?
-    let isFinal: Bool
-    let errorDomain: String?
-    let errorCode: Int?
-    let errorDescription: String?
-}
-
-// MARK: - Native macOS Speech Dictation Controller
+// MARK: - Siri-Free macOS Voice Dictation Controller (AVAudioEngine -> 16 kHz Mono WAV -> CoreEngine)
 
 @MainActor
 @Observable
 final class SpeechDictationController {
-    private(set) var isListening: Bool = false
-    private(set) var isStarting: Bool = false
+    private(set) var phase: DictationPhase = .idle
     private(set) var activeTarget: DictationTarget?
     private(set) var audioLevel: Float = 0.0
-    private(set) var isUsingOnDeviceRecognition: Bool = false
-    private(set) var liveTranscript: String = ""
-    private(set) var lastErrorMessage: String?
-    private(set) var deniedPermissionPane: DictationPermissionPane?
+    private(set) var statusHint: String?
+    private(set) var errorMessage: String?
+    private(set) var permissionDeniedKind: DictationPermissionKind?
+
+    var isListening: Bool { phase == .recording }
+    var isProcessing: Bool { phase == .transcribing || phase == .polishing }
 
     /// Optional status/error notifier wired by `AppState` to surface concise toasts.
     var onStatusMessage: ((String, ToastBanner.Style) -> Void)?
 
+    private struct ActiveSessionHandlers {
+        let target: DictationTarget
+        let prefixText: String
+        let willPolishWithAgent: Bool
+        let transcribeAndRefine: @Sendable (URL) async throws -> VoiceRefinementResult
+        let onComplete: @MainActor (VoiceRefinementResult, String) -> Void
+    }
+
     private var sessionToken: UInt64 = 0
     private var audioEngine: AVAudioEngine?
     private var hasInstalledTap: Bool = false
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
+    private var recorderSink: VoiceWAVRecorderSink?
+    private var currentWAVURL: URL?
+    private var activeHandlers: ActiveSessionHandlers?
+
     private var startTask: Task<Void, Never>?
-    private var silenceTask: Task<Void, Never>?
+    private var maxDurationTask: Task<Void, Never>?
+    private var processingTask: Task<Void, Never>?
 
-    private var prefixText: String = ""
-    private var onTextUpdate: (@MainActor (String) -> Void)?
-
-    private let initialSilenceTimeoutSeconds: Double = 14.0
-    private let postSpeechSilenceTimeoutSeconds: Double = 6.0
+    private let maxRecordingSeconds: Double = 180.0
 
     func isActive(for target: DictationTarget) -> Bool {
-        (isListening || isStarting) && activeTarget == target
+        phase != .idle && activeTarget == target
+    }
+
+    func phase(for target: DictationTarget) -> DictationPhase {
+        activeTarget == target ? phase : .idle
     }
 
     func dismissPermissionNotice() {
-        deniedPermissionPane = nil
-        lastErrorMessage = nil
+        permissionDeniedKind = nil
+        errorMessage = nil
     }
 
+    /// Toggles voice dictation for `target`:
+    /// - When `.idle`: requests Microphone permission only (never Siri / SFSpeechRecognizer) and begins 16 kHz WAV capture.
+    /// - When `.recording` for the same `target`: stops capture, flushes WAV, transcribes + refines, deletes temp WAV, and calls `onComplete`.
+    /// - When `.recording` for another target: cancels the other target and starts recording for `target`.
+    /// - When `.transcribing` or `.polishing`: ignored (use `cancel()` to abort processing).
     func toggle(
         target: DictationTarget,
         initialText: String,
-        onUpdate: @escaping @MainActor (String) -> Void
+        willPolishWithAgent: Bool,
+        transcribeAndRefine: @escaping @Sendable (URL) async throws -> VoiceRefinementResult,
+        onComplete: @escaping @MainActor (VoiceRefinementResult, String) -> Void
     ) {
-        if isActive(for: target) {
-            stop()
+        if phase == .recording && activeTarget == target {
+            finishRecording()
             return
         }
 
-        stop()
-        lastErrorMessage = nil
-        deniedPermissionPane = nil
+        if isProcessing {
+            return
+        }
+
+        if phase != .idle {
+            cancel()
+        }
+
+        errorMessage = nil
+        permissionDeniedKind = nil
         activeTarget = target
-        isStarting = true
+        statusHint = "Starting microphone…"
+        let handlers = ActiveSessionHandlers(
+            target: target,
+            prefixText: initialText,
+            willPolishWithAgent: willPolishWithAgent,
+            transcribeAndRefine: transcribeAndRefine,
+            onComplete: onComplete
+        )
+        activeHandlers = handlers
+        sessionToken &+= 1
         let token = sessionToken
 
         startTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.beginSession(
-                token: token,
-                target: target,
-                initialText: initialText,
-                onUpdate: onUpdate
-            )
+            await self.beginRecordingSession(token: token, handlers: handlers)
         }
     }
 
-    func stop() {
+    /// Finishes an active recording and runs the async transcription + coding-agent polish pipeline.
+    func finishRecording() {
+        guard phase == .recording, let handlers = activeHandlers else { return }
+
+        maxDurationTask?.cancel()
+        maxDurationTask = nil
+
+        let wavURL = currentWAVURL
+        currentWAVURL = nil
+
+        let recordingSummary = teardownAudioEngineAndFlushFile()
+        audioLevel = 0.0
+
+        guard let wavURL else {
+            resetToIdle()
+            return
+        }
+
+        if recordingSummary.writtenFrames <= 0 {
+            Self.deleteTemporaryAudioFile(at: wavURL)
+            resetToIdle()
+            if let writeErr = recordingSummary.writeError, !writeErr.isEmpty {
+                let message = "Audio recording failed: \(writeErr)"
+                errorMessage = message
+                onStatusMessage?(message, .error)
+            } else {
+                onStatusMessage?("No speech detected.", .info)
+            }
+            return
+        }
+
+        phase = .transcribing
+        statusHint = "Transcribing…"
+        let token = sessionToken
+
+        processingTask = Task { @MainActor [weak self] in
+            guard let self else {
+                Self.deleteTemporaryAudioFile(at: wavURL)
+                return
+            }
+            defer {
+                Self.deleteTemporaryAudioFile(at: wavURL)
+            }
+
+            // Smoothly advance visual status from "Transcribing…" to "Polishing…" while
+            // Stage 2 coding-agent refinement runs (local Whisper typically finishes in ~0.3s).
+            var polishHintTask: Task<Void, Never>?
+            if handlers.willPolishWithAgent {
+                polishHintTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(450))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.sessionToken == token,
+                          self.phase == .transcribing else { return }
+                    self.phase = .polishing
+                    self.statusHint = "Polishing…"
+                }
+            }
+            defer { polishHintTask?.cancel() }
+
+            do {
+                let result = try await handlers.transcribeAndRefine(wavURL)
+                guard self.sessionToken == token, !Task.isCancelled else { return }
+
+                let composed = Self.composeText(
+                    prefix: handlers.prefixText,
+                    transcript: result.refinedText,
+                    target: handlers.target
+                )
+                self.resetToIdle()
+                handlers.onComplete(result, composed)
+            } catch is CancellationError {
+                guard self.sessionToken == token else { return }
+                self.resetToIdle()
+            } catch let voiceError as VoicePipelineError {
+                guard self.sessionToken == token else { return }
+                self.resetToIdle()
+                if case .emptyTranscript = voiceError {
+                    self.onStatusMessage?("No speech detected.", .info)
+                    return
+                }
+                let message = voiceError.localizedDescription
+                self.errorMessage = message
+                self.onStatusMessage?(message, .warning)
+            } catch {
+                guard self.sessionToken == token else { return }
+                self.resetToIdle()
+                let message = "Voice transcription failed: \(error.localizedDescription)"
+                self.errorMessage = message
+                self.onStatusMessage?(message, .error)
+            }
+        }
+    }
+
+    /// Aborts any active recording or in-flight transcription and deletes the temp WAV immediately.
+    func cancel() {
         sessionToken &+= 1
         startTask?.cancel()
         startTask = nil
-        silenceTask?.cancel()
-        silenceTask = nil
+        maxDurationTask?.cancel()
+        maxDurationTask = nil
+        processingTask?.cancel()
+        processingTask = nil
 
+        _ = teardownAudioEngineAndFlushFile()
+
+        if let wavURL = currentWAVURL {
+            Self.deleteTemporaryAudioFile(at: wavURL)
+            currentWAVURL = nil
+        }
+
+        resetToIdle()
+    }
+
+    /// Convenience alias for aborting active dictation on view/tab switches, shutdown, or submit.
+    func stop() {
+        cancel()
+    }
+
+    func openPrivacySettings(for kind: DictationPermissionKind? = nil) {
+        let resolvedKind = kind ?? permissionDeniedKind ?? .microphone
+        guard let url = resolvedKind.settingsURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    /// Combines an existing draft prefix and a transcribed/refined snippet with natural spacing or newlines.
+    static func composeText(
+        prefix: String,
+        transcript: String,
+        target: DictationTarget = .chatComposer
+    ) -> String {
+        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTranscript.isEmpty else { return prefix }
+        guard !prefix.isEmpty else { return trimmedTranscript }
+
+        guard let lastChar = prefix.last else { return trimmedTranscript }
+        if lastChar.isWhitespace || lastChar.isNewline {
+            return "\(prefix)\(trimmedTranscript)"
+        }
+
+        if target == .notesEditor {
+            // If the note currently ends on a Markdown heading line without a trailing newline, start a new paragraph.
+            let lastLine = prefix.components(separatedBy: .newlines).last ?? prefix
+            if lastLine.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                return "\(prefix)\n\n\(trimmedTranscript)"
+            }
+        }
+
+        return "\(prefix) \(trimmedTranscript)"
+    }
+
+    // MARK: - Private Recording Lifecycle
+
+    private func beginRecordingSession(
+        token: UInt64,
+        handlers: ActiveSessionHandlers
+    ) async {
+        do {
+            try await ensureMicrophonePermission()
+            guard sessionToken == token, !Task.isCancelled else { return }
+
+            let engine = AVAudioEngine()
+            let inputNode = engine.inputNode
+            let inputFormat = inputNode.outputFormat(forBus: 0)
+            guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+                throw DictationError.invalidAudioInputFormat
+            }
+
+            let wavURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("oln-voice-\(UUID().uuidString).wav", isDirectory: false)
+
+            let sink = try VoiceWAVRecorderSink(
+                wavURL: wavURL,
+                inputFormat: inputFormat
+            ) { [weak self] level in
+                Task { @MainActor [weak self] in
+                    self?.applyAudioLevel(level, for: token)
+                }
+            }
+
+            self.audioEngine = engine
+            self.recorderSink = sink
+            self.currentWAVURL = wavURL
+
+            Self.installAudioTap(on: inputNode, format: inputFormat, sink: sink)
+            self.hasInstalledTap = true
+
+            engine.prepare()
+            do {
+                try engine.start()
+            } catch {
+                throw DictationError.audioEngineFailed(error.localizedDescription)
+            }
+
+            self.phase = .recording
+            self.activeTarget = handlers.target
+            self.statusHint = "Recording…"
+            self.scheduleMaxDurationGuard(for: token)
+        } catch let dictationError as DictationError {
+            guard sessionToken == token else { return }
+            cancel()
+            let message = dictationError.localizedDescription
+            errorMessage = message
+            permissionDeniedKind = dictationError.permissionKind
+            onStatusMessage?(message, dictationError.permissionKind != nil ? .warning : .error)
+        } catch {
+            guard sessionToken == token else { return }
+            cancel()
+            let message = "Voice dictation failed: \(error.localizedDescription)"
+            errorMessage = message
+            onStatusMessage?(message, .error)
+        }
+    }
+
+    /// Requests ONLY Microphone permission (`AVCaptureDevice.requestAccess(for: .audio)`).
+    /// Intentionally never touches `SFSpeechRecognizer` so macOS Siri & Dictation restrictions never apply.
+    private func ensureMicrophonePermission() async throws {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized:
+            return
+        case .notDetermined:
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            guard granted else { throw DictationError.microphoneDenied }
+        case .denied, .restricted:
+            throw DictationError.microphoneDenied
+        @unknown default:
+            throw DictationError.microphoneDenied
+        }
+    }
+
+    private func applyAudioLevel(_ rawLevel: Float, for token: UInt64) {
+        guard sessionToken == token, phase == .recording else { return }
+        // Exponential smoothing (fast attack, smooth release) for crisp non-jittery bars.
+        let alpha: Float = rawLevel > audioLevel ? 0.45 : 0.22
+        audioLevel = (audioLevel * (1.0 - alpha)) + (rawLevel * alpha)
+    }
+
+    private func scheduleMaxDurationGuard(for token: UInt64) {
+        maxDurationTask?.cancel()
+        maxDurationTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(self?.maxRecordingSeconds ?? 180.0))
+            guard !Task.isCancelled,
+                  let self,
+                  self.sessionToken == token,
+                  self.phase == .recording else { return }
+            self.finishRecording()
+        }
+    }
+
+    @discardableResult
+    private func teardownAudioEngineAndFlushFile() -> (writtenFrames: Int64, writeError: String?) {
         if let engine = audioEngine {
             if hasInstalledTap {
                 engine.inputNode.removeTap(onBus: 0)
@@ -229,231 +614,28 @@ final class SpeechDictationController {
         }
         audioEngine = nil
 
-        recognitionRequest?.endAudio()
-        recognitionRequest = nil
+        let summary = recorderSink?.finish() ?? (writtenFrames: 0, writeError: nil)
+        recorderSink = nil
+        return summary
+    }
 
-        recognitionTask?.cancel()
-        recognitionTask = nil
-
-        onTextUpdate = nil
-        prefixText = ""
-        isStarting = false
-        isListening = false
+    private func resetToIdle() {
+        phase = .idle
         activeTarget = nil
         audioLevel = 0.0
-        liveTranscript = ""
+        statusHint = nil
+        activeHandlers = nil
+        startTask = nil
+        maxDurationTask = nil
+        processingTask = nil
     }
 
-    func openPrivacySettings(for pane: DictationPermissionPane? = nil) {
-        let resolvedPane = pane ?? deniedPermissionPane ?? .microphone
-        guard let url = resolvedPane.settingsURL else { return }
-        NSWorkspace.shared.open(url)
-    }
-
-    /// Combines an existing draft prefix and a live partial/final transcript with natural spacing.
-    static func composeText(prefix: String, transcript: String) -> String {
-        let trimmedTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedTranscript.isEmpty else { return prefix }
-        guard !prefix.isEmpty else { return trimmedTranscript }
-        let needsSpace: Bool
-        if let last = prefix.last {
-            needsSpace = !last.isWhitespace && !last.isNewline
-        } else {
-            needsSpace = false
-        }
-        return needsSpace ? "\(prefix) \(trimmedTranscript)" : "\(prefix)\(trimmedTranscript)"
-    }
-
-    // MARK: - Private Session Lifecycle
-
-    private func beginSession(
-        token: UInt64,
-        target: DictationTarget,
-        initialText: String,
-        onUpdate: @escaping @MainActor (String) -> Void
-    ) async {
-        do {
-            try await ensurePermissions()
-            guard sessionToken == token, !Task.isCancelled else { return }
-
-            guard let recognizer = SFSpeechRecognizer(locale: Locale.current)
-                ?? SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
-                  recognizer.isAvailable else {
-                throw DictationError.recognizerUnavailable
-            }
-
-            let request = SFSpeechAudioBufferRecognitionRequest()
-            request.shouldReportPartialResults = true
-            request.addsPunctuation = true
-            if recognizer.supportsOnDeviceRecognition {
-                request.requiresOnDeviceRecognition = true
-                isUsingOnDeviceRecognition = true
-            } else {
-                request.requiresOnDeviceRecognition = false
-                isUsingOnDeviceRecognition = false
-            }
-
-            let engine = AVAudioEngine()
-            let inputNode = engine.inputNode
-            let recordingFormat = inputNode.outputFormat(forBus: 0)
-            guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
-                throw DictationError.invalidAudioInputFormat
-            }
-
-            self.audioEngine = engine
-            self.recognitionRequest = request
-            self.prefixText = initialText
-            self.onTextUpdate = onUpdate
-            self.liveTranscript = ""
-
-            let sink = DictationAudioBufferSink(request: request) { [weak self] level in
-                Task { @MainActor [weak self] in
-                    self?.applyAudioLevel(level, for: token)
-                }
-            }
-
-            Self.installAudioTap(on: inputNode, format: recordingFormat, sink: sink)
-            self.hasInstalledTap = true
-
-            engine.prepare()
-            do {
-                try engine.start()
-            } catch {
-                throw DictationError.audioEngineFailed(error.localizedDescription)
-            }
-
-            self.recognitionTask = Self.startRecognitionTask(
-                recognizer: recognizer,
-                request: request
-            ) { [weak self] snapshot in
-                Task { @MainActor [weak self] in
-                    self?.handleRecognitionSnapshot(snapshot, for: token)
-                }
-            }
-
-            self.isStarting = false
-            self.isListening = true
-            self.activeTarget = target
-            self.scheduleSilenceTimeout(seconds: initialSilenceTimeoutSeconds, for: token)
-        } catch let dictationError as DictationError {
-            guard sessionToken == token else { return }
-            stop()
-            let message = dictationError.localizedDescription
-            lastErrorMessage = message
-            deniedPermissionPane = dictationError.permissionPane
-            onStatusMessage?(message, dictationError.permissionPane != nil ? .warning : .error)
-        } catch {
-            guard sessionToken == token else { return }
-            stop()
-            let message = "Voice dictation failed: \(error.localizedDescription)"
-            lastErrorMessage = message
-            onStatusMessage?(message, .error)
-        }
-    }
-
-    private func ensurePermissions() async throws {
-        // 1. Microphone permission
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            break
-        case .notDetermined:
-            let granted = await AVCaptureDevice.requestAccess(for: .audio)
-            guard granted else { throw DictationError.microphoneDenied }
-        case .denied, .restricted:
-            throw DictationError.microphoneDenied
-        @unknown default:
-            throw DictationError.microphoneDenied
-        }
-
-        // 2. Speech Recognition permission
-        let speechStatus: SFSpeechRecognizerAuthorizationStatus
-        let currentStatus = SFSpeechRecognizer.authorizationStatus()
-        if currentStatus == .notDetermined {
-            speechStatus = await Self.requestSpeechAuthorization()
-        } else {
-            speechStatus = currentStatus
-        }
-
-        switch speechStatus {
-        case .authorized:
-            return
-        case .denied:
-            throw DictationError.speechRecognitionDenied
-        case .restricted:
-            throw DictationError.speechRecognitionRestricted
-        case .notDetermined:
-            throw DictationError.speechRecognitionDenied
-        @unknown default:
-            throw DictationError.speechRecognitionDenied
-        }
-    }
-
-    private func applyAudioLevel(_ rawLevel: Float, for token: UInt64) {
-        guard sessionToken == token, isListening else { return }
-        // Exponential smoothing (fast attack, smooth release) for crisp non-jittery bars.
-        let alpha: Float = rawLevel > audioLevel ? 0.45 : 0.22
-        audioLevel = (audioLevel * (1.0 - alpha)) + (rawLevel * alpha)
-    }
-
-    private func handleRecognitionSnapshot(_ snapshot: RecognitionCallbackSnapshot, for token: UInt64) {
-        guard sessionToken == token else { return }
-
-        if let transcript = snapshot.transcript {
-            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                liveTranscript = trimmed
-                let composed = Self.composeText(prefix: prefixText, transcript: trimmed)
-                onTextUpdate?(composed)
-                scheduleSilenceTimeout(seconds: postSpeechSilenceTimeoutSeconds, for: token)
-            }
-        }
-
-        if snapshot.isFinal {
-            stop()
-            return
-        }
-
-        if let errorDescription = snapshot.errorDescription {
-            let isBenignNoSpeech = (snapshot.errorCode == 1110) // kAFAssistantErrorDomain "No speech detected"
-            let isCancellation = (snapshot.errorCode == 203 || snapshot.errorCode == 216 || snapshot.errorCode == 301)
-            let hadTranscript = !liveTranscript.isEmpty
-            stop()
-
-            if isCancellation || (isBenignNoSpeech && hadTranscript) {
-                return
-            }
-            if isBenignNoSpeech {
-                onStatusMessage?("No speech detected.", .info)
-                return
-            }
-            lastErrorMessage = errorDescription
-            onStatusMessage?("Dictation stopped: \(errorDescription)", .warning)
-        }
-    }
-
-    private func scheduleSilenceTimeout(seconds: Double, for token: UInt64) {
-        silenceTask?.cancel()
-        silenceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(seconds))
-            guard !Task.isCancelled, let self, self.sessionToken == token, self.isListening else { return }
-            self.stop()
-        }
-    }
-
-    // MARK: - Nonisolated Framework Bridges (Zero MainActor Isolation on Background/Audio Threads)
-
-    private nonisolated static func requestSpeechAuthorization() async -> SFSpeechRecognizerAuthorizationStatus {
-        await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
-            }
-        }
-    }
+    // MARK: - Nonisolated Audio & File Helpers
 
     private nonisolated static func installAudioTap(
         on inputNode: AVAudioInputNode,
         format: AVAudioFormat,
-        sink: DictationAudioBufferSink
+        sink: VoiceWAVRecorderSink
     ) {
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
@@ -461,21 +643,10 @@ final class SpeechDictationController {
         }
     }
 
-    private nonisolated static func startRecognitionTask(
-        recognizer: SFSpeechRecognizer,
-        request: SFSpeechAudioBufferRecognitionRequest,
-        onEvent: @escaping @Sendable (RecognitionCallbackSnapshot) -> Void
-    ) -> SFSpeechRecognitionTask {
-        recognizer.recognitionTask(with: request) { result, error in
-            let nsError = error as NSError?
-            let snapshot = RecognitionCallbackSnapshot(
-                transcript: result?.bestTranscription.formattedString,
-                isFinal: result?.isFinal ?? false,
-                errorDomain: nsError?.domain,
-                errorCode: nsError?.code,
-                errorDescription: error?.localizedDescription
-            )
-            onEvent(snapshot)
+    private nonisolated static func deleteTemporaryAudioFile(at url: URL) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            try? fm.removeItem(at: url)
         }
     }
 }
@@ -540,9 +711,9 @@ struct DictationPulsingStopDot: View {
     }
 }
 
-/// Compact dismissible inline hint shown only when Microphone or Speech permission was denied.
+/// Compact dismissible inline hint shown only when Microphone permission was denied.
 struct DictationPermissionHintBar: View {
-    let pane: DictationPermissionPane
+    let kind: DictationPermissionKind
     let theme: ThemePalette
     let onOpenSettings: () -> Void
     let onDismiss: () -> Void
@@ -553,7 +724,7 @@ struct DictationPermissionHintBar: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.amberInk)
 
-            Text("\(pane.title) access is required for voice dictation.")
+            Text("\(kind.title) access is required for voice dictation.")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(theme.inkSecondary)
                 .lineLimit(1)

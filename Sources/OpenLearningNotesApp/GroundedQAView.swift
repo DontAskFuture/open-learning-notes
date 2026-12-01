@@ -823,15 +823,40 @@ struct GroundedQAView: View {
 
     private func composerCard(theme: ThemePalette) -> some View {
         let canSend = !appState.qaDraftQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let isDictating = appState.speechDictation.isActive(for: .chatComposer)
+        let dictationPhase = appState.speechDictation.phase(for: .chatComposer)
+        let isRecording = dictationPhase == .recording
+        let isProcessingVoice = dictationPhase == .transcribing || dictationPhase == .polishing
+
+        let placeholder: String = {
+            switch dictationPhase {
+            case .idle:
+                return "Ask anything about your sources…"
+            case .recording:
+                return "Recording… click Stop or press ⇧⌘D when finished"
+            case .transcribing:
+                return "Transcribing speech locally…"
+            case .polishing:
+                return "Polishing grammar & project terms…"
+            }
+        }()
+
+        let borderColor: Color = {
+            if isRecording {
+                return OLNTheme.fragileCoral.opacity(0.6)
+            }
+            if isProcessingVoice {
+                return theme.accent.opacity(0.45)
+            }
+            return composerFocused ? theme.accent.opacity(0.55) : theme.borderStrong
+        }()
 
         return VStack(spacing: 10) {
-            if let deniedPane = appState.speechDictation.deniedPermissionPane {
+            if let deniedKind = appState.speechDictation.permissionDeniedKind {
                 DictationPermissionHintBar(
-                    pane: deniedPane,
+                    kind: deniedKind,
                     theme: theme,
                     onOpenSettings: {
-                        appState.speechDictation.openPrivacySettings(for: deniedPane)
+                        appState.speechDictation.openPrivacySettings(for: deniedKind)
                     },
                     onDismiss: {
                         appState.speechDictation.dismissPermissionNotice()
@@ -840,7 +865,7 @@ struct GroundedQAView: View {
             }
 
             TextField(
-                isDictating ? "Listening… speak your question" : "Ask anything about your sources…",
+                placeholder,
                 text: $appState.qaDraftQuestion,
                 axis: .vertical
             )
@@ -960,48 +985,23 @@ struct GroundedQAView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    isDictating
-                        ? OLNTheme.fragileCoral.opacity(0.6)
-                        : (composerFocused ? theme.accent.opacity(0.55) : theme.borderStrong),
-                    lineWidth: isDictating ? 1.1 : 0.9
+                    borderColor,
+                    lineWidth: (isRecording || isProcessingVoice) ? 1.1 : 0.9
                 )
         )
-        .animation(.easeOut(duration: 0.16), value: isDictating)
+        .animation(.easeOut(duration: 0.16), value: dictationPhase)
     }
 
+    @ViewBuilder
     private func composerDictationButton(theme: ThemePalette) -> some View {
-        let isActive = appState.speechDictation.isActive(for: .chatComposer)
+        let phase = appState.speechDictation.phase(for: .chatComposer)
 
-        return Button {
-            composerFocused = true
-            appState.toggleChatDictation()
-        } label: {
-            if isActive {
-                HStack(spacing: 6) {
-                    DictationWaveformBars(
-                        level: appState.speechDictation.audioLevel,
-                        tint: theme.coralInk,
-                        maxHeight: 11,
-                        barWidth: 2.0
-                    )
-                    Text("Listening…")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.coralInk)
-                        .lineLimit(1)
-                    DictationPulsingStopDot(size: 17)
-                }
-                .padding(.leading, 9)
-                .padding(.trailing, 4)
-                .frame(height: 28)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.coralBg)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(OLNTheme.fragileCoral.opacity(0.42), lineWidth: 0.8)
-                )
-            } else {
+        switch phase {
+        case .idle:
+            Button {
+                composerFocused = true
+                appState.toggleChatDictation()
+            } label: {
                 Image(systemName: "mic")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(isHoveringMicButton ? theme.inkPrimary : theme.inkSecondary)
@@ -1015,12 +1015,90 @@ struct GroundedQAView: View {
                             .strokeBorder(theme.border, lineWidth: 0.7)
                     )
             }
+            .buttonStyle(.plain)
+            .onHover { hovering in
+                isHoveringMicButton = hovering
+            }
+            .help("Voice dictation (⇧⌘D) — local Whisper + agent polish")
+
+        case .recording:
+            HStack(spacing: 4) {
+                Button {
+                    appState.toggleChatDictation()
+                } label: {
+                    HStack(spacing: 5.5) {
+                        DictationWaveformBars(
+                            level: appState.speechDictation.audioLevel,
+                            tint: theme.coralInk,
+                            maxHeight: 11,
+                            barWidth: 2.0
+                        )
+                        Text("Stop")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(theme.coralInk)
+                            .lineLimit(1)
+                        DictationPulsingStopDot(size: 16)
+                    }
+                    .padding(.leading, 9)
+                    .padding(.trailing, 4)
+                    .frame(height: 28)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.coralBg)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(OLNTheme.fragileCoral.opacity(0.45), lineWidth: 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Stop and transcribe (⇧⌘D)")
+
+                Button {
+                    appState.speechDictation.cancel()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(theme.cardMuted)
+                        )
+                        .overlay(
+                            Circle()
+                                .strokeBorder(theme.border, lineWidth: 0.7)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Cancel recording")
+            }
+
+        case .transcribing, .polishing:
+            let isPolishing = (phase == .polishing)
+            HStack(spacing: 5.5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text(isPolishing ? "Polishing…" : "Transcribing…")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(isPolishing ? theme.accent : theme.inkSecondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(isPolishing ? theme.accentSoft : theme.cardMuted)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        isPolishing ? theme.accent.opacity(0.32) : theme.border,
+                        lineWidth: 0.75
+                    )
+            )
+            .help(isPolishing ? "Polishing grammar & project terminology…" : "Transcribing recorded audio…")
         }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            isHoveringMicButton = hovering
-        }
-        .help(isActive ? "Stop voice dictation (⇧⌘D)" : "Voice dictation (⇧⌘D)")
     }
 
     private func composerModelToggleButton(theme: ThemePalette) -> some View {

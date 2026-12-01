@@ -104,7 +104,7 @@ struct OpenLearningNotesApp: App {
             CommandGroup(after: .pasteboard) {
                 Divider()
 
-                Button(appState.speechDictation.isListening ? "Stop Voice Dictation" : "Voice Dictation") {
+                Button(appState.speechDictation.isListening ? "Stop & Transcribe Voice" : (appState.speechDictation.isProcessing ? "Cancel Voice Transcription" : "Voice Dictation")) {
                     appState.toggleVoiceDictationForActiveView()
                 }
                 .keyboardShortcut("d", modifiers: [.command, .shift])

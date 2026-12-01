@@ -80,10 +80,11 @@ struct SettingsView: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
 
-                        // Right Column: Vault & Backup (Private Git Auto-Sync + Local Vault)
+                        // Right Column: Private Git Auto-Sync, Voice-to-Text & Local Vault
                         VStack(alignment: .leading, spacing: 14) {
                             privateGitAutoSyncSection(theme: theme)
                                 .id("private-git-backup-card")
+                            voiceToTextSection(theme: theme)
                             vaultAndStorageSection(theme: theme)
                         }
                         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -98,7 +99,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .frame(width: 900, height: 596)
+        .frame(width: 920, height: 684)
         .background(theme.canvas)
         .onAppear {
             selectedAPIProvider = appState.providerSelection.directAPIProvider
@@ -107,6 +108,7 @@ struct SettingsView: View {
                 Task { await appState.refreshProviderHealth() }
             }
             Task { await appState.refreshGitBackupStatus() }
+            Task { await appState.refreshVoicePipelineStatus() }
         }
         .onChange(of: appState.providerSelection.directAPIProvider) { _, newValue in
             selectedAPIProvider = newValue
@@ -783,6 +785,147 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Voice-to-Text (Siri-Free Local Whisper + Coding-Agent Polish)
+
+    private func voiceToTextSection(theme: ThemePalette) -> some View {
+        let status = appState.voicePipelineStatus
+        let badge = voiceEngineBadge(for: status, theme: theme)
+        let needsWhisperModel = (status?.whisperModelPath == nil)
+        let missingWhisperCLI = (status != nil && status?.whisperBinaryPath == nil)
+
+        return SurfaceCard(padding: 14, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .fill(theme.accentSoft)
+                            .frame(width: 24, height: 24)
+                        Image(systemName: "waveform")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Voice-to-Text")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                        Text("Siri-free dictation (⇧⌘D)")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    SoftBadge(
+                        text: badge.label,
+                        systemImage: badge.icon,
+                        ink: badge.ink,
+                        background: badge.bg
+                    )
+                }
+
+                if let status, !status.isWhisperReady {
+                    HStack(spacing: 8) {
+                        if missingWhisperCLI {
+                            Text("Run `brew install whisper-cpp` for offline Metal speech.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(theme.inkSecondary)
+                                .lineLimit(2)
+                        } else if needsWhisperModel {
+                            Text("Download `ggml-base.en` (~141 MB) for offline transcription.")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(theme.inkSecondary)
+                                .lineLimit(2)
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if needsWhisperModel {
+                            Button {
+                                Task { await appState.downloadWhisperModel() }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    if appState.isDownloadingWhisperModel {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                        Text("Downloading…")
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text("Download Model")
+                                    }
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(appState.isDownloadingWhisperModel)
+                        }
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.cardMuted.opacity(0.65))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(theme.border, lineWidth: 0.6)
+                    )
+                }
+
+                Divider()
+                    .overlay(theme.border)
+
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text("Polish with coding agent")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(theme.inkPrimary)
+                        Text("Grammar correction & Project context")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.inkSecondary)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("Polish with coding agent", isOn: $appState.voicePolishWithAgent)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+
+                HStack(alignment: .center, spacing: 10) {
+                    Text("Translate to English")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.inkPrimary)
+                    Spacer(minLength: 8)
+                    Toggle("Translate to English", isOn: $appState.voiceTranslateToEnglish)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    private func voiceEngineBadge(
+        for status: VoicePipelineStatus?,
+        theme: ThemePalette
+    ) -> (label: String, icon: String, ink: Color, bg: Color) {
+        guard let status else {
+            return ("Checking…", "waveform", theme.slateInk, theme.slateBg)
+        }
+        if status.isWhisperReady {
+            return ("Local Whisper · Metal Ready", "checkmark.circle.fill", theme.emeraldInk, theme.emeraldBg)
+        }
+        if status.isDirectAPIAudioReady {
+            return ("Direct API Audio", "cloud", theme.blueInk, theme.blueBg)
+        }
+        if status.whisperBinaryPath != nil && status.whisperModelPath == nil {
+            return ("Model Needed", "arrow.down.circle", theme.amberInk, theme.amberBg)
+        }
+        return ("Install whisper-cpp", "exclamationmark.triangle", theme.amberInk, theme.amberBg)
     }
 
     // MARK: - Vault & Storage

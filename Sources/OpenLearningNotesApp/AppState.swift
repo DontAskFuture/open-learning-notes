@@ -127,6 +127,8 @@ final class AppState {
     static let directAPIProviderDefaultsKey = "oln.selectedDirectAPIProvider"
     static let reasoningEffortDefaultsKey = "oln.selectedReasoningEffort"
     static let savedModelsByProviderDefaultsKey = "oln.savedModelsByProvider"
+    static let voicePolishWithAgentDefaultsKey = "oln.voicePolishWithAgent"
+    static let voiceTranslateToEnglishDefaultsKey = "oln.voiceTranslateToEnglish"
 
     // MARK: Theme & Appearance
 
@@ -173,6 +175,18 @@ final class AppState {
     // MARK: Voice Dictation
 
     let speechDictation = SpeechDictationController()
+    var voicePolishWithAgent: Bool {
+        didSet {
+            UserDefaults.standard.set(voicePolishWithAgent, forKey: Self.voicePolishWithAgentDefaultsKey)
+        }
+    }
+    var voiceTranslateToEnglish: Bool {
+        didSet {
+            UserDefaults.standard.set(voiceTranslateToEnglish, forKey: Self.voiceTranslateToEnglishDefaultsKey)
+        }
+    }
+    var voicePipelineStatus: VoicePipelineStatus?
+    var isDownloadingWhisperModel: Bool = false
 
     // MARK: Private Git Auto-Sync
 
@@ -436,6 +450,8 @@ final class AppState {
         let defaults = UserDefaults.standard
         let savedRaw = defaults.string(forKey: Self.appearanceDefaultsKey)
         self.appearanceMode = savedRaw.flatMap(AppearanceMode.init(rawValue:)) ?? .system
+        self.voicePolishWithAgent = (defaults.object(forKey: Self.voicePolishWithAgentDefaultsKey) as? Bool) ?? true
+        self.voiceTranslateToEnglish = (defaults.object(forKey: Self.voiceTranslateToEnglishDefaultsKey) as? Bool) ?? false
         self.vaultURL = vaultURL ?? Self.resolveLaunchVaultURL()
 
         let storedModels = defaults.dictionary(forKey: Self.savedModelsByProviderDefaultsKey) as? [String: String] ?? [:]
@@ -589,6 +605,9 @@ final class AppState {
             await opened.startGitBackupSchedulerIfEnabled()
             self.gitBackupStatus = await opened.fetchGitBackupStatus()
 
+            // Inspect Siri-free Voice-to-Text pipeline readiness (local Whisper + Direct API + Agent polish)
+            self.voicePipelineStatus = await opened.voicePipelineStatus()
+
             isDeepIdle = false
             isBooting = false
 
@@ -674,31 +693,113 @@ final class AppState {
 
     // MARK: Voice Dictation
 
-    func toggleChatDictation() {
-        speechDictation.toggle(
-            target: .chatComposer,
-            initialText: qaDraftQuestion
-        ) { [weak self] updated in
-            self?.qaDraftQuestion = updated
+    func refreshVoicePipelineStatus() async {
+        guard let engine else { return }
+        voicePipelineStatus = await engine.voicePipelineStatus()
+    }
+
+    func downloadWhisperModel() async {
+        guard let engine, !isDownloadingWhisperModel else { return }
+        isDownloadingWhisperModel = true
+        defer { isDownloadingWhisperModel = false }
+
+        do {
+            let modelURL = try await engine.downloadWhisperBaseModel()
+            voicePipelineStatus = await engine.voicePipelineStatus()
+            showToast("Downloaded \(modelURL.lastPathComponent) — local Whisper ready.", style: .success)
+        } catch {
+            voicePipelineStatus = await engine.voicePipelineStatus()
+            showToast("Whisper model download failed: \(error.localizedDescription)", style: .error, durationSeconds: 5.0)
         }
     }
 
+    func toggleChatDictation() {
+        if speechDictation.phase == .recording && speechDictation.activeTarget == .chatComposer {
+            speechDictation.finishRecording()
+            return
+        }
+        guard let engine else {
+            showToast("Workspace is still starting…", style: .info)
+            return
+        }
+
+        let notebookID = selectedNotebookID
+        let polish = voicePolishWithAgent
+        let translate = voiceTranslateToEnglish
+        let providerKind = providerSelection.providerKind
+
+        speechDictation.toggle(
+            target: .chatComposer,
+            initialText: qaDraftQuestion,
+            willPolishWithAgent: polish,
+            transcribeAndRefine: { wavURL in
+                try await engine.transcribeAndRefineVoice(
+                    wavURL: wavURL,
+                    notebookID: notebookID,
+                    target: .chatPrompt,
+                    polishWithAgent: polish,
+                    translateToEnglish: translate,
+                    providerKind: providerKind,
+                    modelID: nil
+                )
+            },
+            onComplete: { [weak self] result, composedText in
+                guard let self else { return }
+                self.qaDraftQuestion = composedText
+                self.showToast(Self.formatVoiceResultToast(result), style: .success, durationSeconds: 3.8)
+            }
+        )
+    }
+
     func toggleNotesDictation() {
+        if speechDictation.phase == .recording && speechDictation.activeTarget == .notesEditor {
+            speechDictation.finishRecording()
+            return
+        }
         guard activeNoteDocument != nil else {
             showToast("Select or create a note to dictate into.", style: .info)
             return
         }
+        guard let engine else {
+            showToast("Workspace is still starting…", style: .info)
+            return
+        }
+
+        let notebookID = selectedNotebookID
+        let polish = voicePolishWithAgent
+        let translate = voiceTranslateToEnglish
+        let providerKind = providerSelection.providerKind
+
         speechDictation.toggle(
             target: .notesEditor,
-            initialText: activeNoteBodyDraft
-        ) { [weak self] updated in
-            self?.updateActiveNoteBody(updated)
-        }
+            initialText: activeNoteBodyDraft,
+            willPolishWithAgent: polish,
+            transcribeAndRefine: { wavURL in
+                try await engine.transcribeAndRefineVoice(
+                    wavURL: wavURL,
+                    notebookID: notebookID,
+                    target: .noteBody,
+                    polishWithAgent: polish,
+                    translateToEnglish: translate,
+                    providerKind: providerKind,
+                    modelID: nil
+                )
+            },
+            onComplete: { [weak self] result, composedText in
+                guard let self else { return }
+                self.updateActiveNoteBody(composedText)
+                self.showToast(Self.formatVoiceResultToast(result), style: .success, durationSeconds: 3.8)
+            }
+        )
     }
 
     func toggleVoiceDictationForActiveView() {
-        if speechDictation.isListening || speechDictation.isStarting {
-            speechDictation.stop()
+        if speechDictation.phase == .recording {
+            speechDictation.finishRecording()
+            return
+        }
+        if speechDictation.isProcessing {
+            speechDictation.cancel()
             return
         }
         if selectedSection == .notes {
@@ -708,6 +809,27 @@ final class AppState {
                 selectedSection = .qa
             }
             toggleChatDictation()
+        }
+    }
+
+    private static func formatVoiceResultToast(_ result: VoiceRefinementResult) -> String {
+        let totalSeconds = Double(max(0, result.transcribeMs + result.polishMs)) / 1000.0
+        let durationText = String(format: "%.1fs", totalSeconds)
+
+        if let model = result.polishedByModel, !model.isEmpty {
+            let modelName = ModelCatalog.humanizeModelName(model)
+            return "Polished with \(modelName) · \(durationText)"
+        }
+
+        switch result.engineUsed {
+        case .localWhisperCLI:
+            return "Transcribed locally · \(durationText)"
+        case .directAPIGemini:
+            return "Transcribed via Gemini · \(durationText)"
+        case .directAPIOpenAI:
+            return "Transcribed via OpenAI · \(durationText)"
+        case .appleSpeech, .unavailable:
+            return "Transcribed · \(durationText)"
         }
     }
 
@@ -2306,6 +2428,7 @@ final class AppState {
         if refreshHealthAfterSwitch {
             await refreshProviderHealth()
         }
+        await refreshVoicePipelineStatus()
     }
 
     private func persistProviderPreferences(
@@ -2342,6 +2465,7 @@ final class AppState {
                 self.providerSelection = await engine.currentProviderSelection()
             }
             await refreshProviderHealth()
+            await refreshVoicePipelineStatus()
             showToast("Saved \(provider.rawValue.uppercased()) key in Keychain.", style: .success)
             return true
         } catch {
@@ -2355,6 +2479,7 @@ final class AppState {
         do {
             try await engine.deleteDirectAPIKey(provider: provider)
             await refreshProviderHealth()
+            await refreshVoicePipelineStatus()
             showToast("Removed \(provider.rawValue.uppercased()) key from Keychain.", style: .info)
         } catch {
             showToast("Keychain delete failed: \(error.localizedDescription)", style: .error)
