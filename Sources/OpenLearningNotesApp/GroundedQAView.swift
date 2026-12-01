@@ -457,15 +457,17 @@ struct GroundedQAView: View {
 
             // Assistant Response Column
             VStack(alignment: .leading, spacing: 11) {
-                // Single-line expandable retrieved sources disclosure chip + subtle model tag + model-knowledge pill
+                let displayAnswerText = Self.stripLegacyFallbackPreamble(from: turn.answerText)
+                let hasAnswerBody = !displayAnswerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let turnModelTag = ModelCatalog.compactTurnBadgeLabel(from: turn.providerLabel)
-                let showModelKnowledgePill = !turn.isStreaming
-                    && turn.errorMessage == nil
-                    && !turn.answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let showGeneralKnowledgeFooter = !turn.isStreaming
                     && turn.verifiedChips.isEmpty
-                    && (turn.isBeyondSources || turn.groundingRail.isEmpty || turn.groundingMode == .augmented)
+                    && turn.isBeyondSources
+                    && turn.errorMessage == nil
+                    && hasAnswerBody
 
-                if !turn.groundingRail.isEmpty || turnModelTag != nil || showModelKnowledgePill {
+                // Single-line expandable retrieved sources disclosure chip + subtle model tag
+                if !turn.groundingRail.isEmpty || turnModelTag != nil {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             if !turn.groundingRail.isEmpty {
@@ -525,29 +527,6 @@ struct GroundedQAView: View {
                                 )
                                 .help(turn.providerLabel)
                             }
-
-                            if showModelKnowledgePill {
-                                HStack(spacing: 4.5) {
-                                    Image(systemName: "brain")
-                                        .font(.system(size: 9, weight: .semibold))
-                                        .foregroundStyle(theme.amberInk)
-                                    Text("Model knowledge")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(theme.amberInk)
-                                        .lineLimit(1)
-                                }
-                                .padding(.horizontal, 8.5)
-                                .padding(.vertical, 4.5)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(theme.amberBg)
-                                )
-                                .overlay(
-                                    Capsule(style: .continuous)
-                                        .strokeBorder(theme.amberInk.opacity(theme.isDark ? 0.28 : 0.22), lineWidth: 0.65)
-                                )
-                                .help("Not covered in selected sources — answered from model knowledge")
-                            }
                         }
 
                         if isSourcesExpanded && !turn.groundingRail.isEmpty {
@@ -562,24 +541,6 @@ struct GroundedQAView: View {
                             .transition(.opacity.combined(with: .move(edge: .top)))
                         }
                     }
-                }
-
-                // Subtle open-knowledge notice only when Augmented mode active with mixed citations or while streaming
-                if turn.isBeyondSources && turn.groundingMode == .augmented && !showModelKnowledgePill {
-                    HStack(spacing: 7) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 11))
-                            .foregroundStyle(theme.amberInk)
-                        Text("Open mode active — uncited statements may include general knowledge.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.amberInk)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(theme.amberBg)
-                    )
                 }
 
                 // Warnings (if any)
@@ -617,15 +578,48 @@ struct GroundedQAView: View {
                     }
                     .padding(.vertical, 4)
                 } else {
-                    renderStructuredAnswer(turn.answerText, chipLookup: chipLookup, theme: theme)
+                    renderStructuredAnswer(displayAnswerText, chipLookup: chipLookup, theme: theme)
                 }
 
-                // Compact Cited Sources Row + Subtle Hover Actions
+                // Answer Footer: Quiet General-Knowledge Notice OR Compact Cited Sources + Subtle Hover Actions
                 let citedChips = turn.verifiedChips.isEmpty
-                    ? (showModelKnowledgePill ? [] : Array(turn.groundingRail.prefix(3)))
+                    ? (showGeneralKnowledgeFooter ? [] : Array(turn.groundingRail.prefix(3)))
                     : turn.verifiedChips
-                if !turn.isStreaming && !turn.answerText.isEmpty {
-                    if citedChips.count <= 2 {
+                if !turn.isStreaming && hasAnswerBody && turn.errorMessage == nil {
+                    if showGeneralKnowledgeFooter {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Rectangle()
+                                .fill(theme.border.opacity(0.7))
+                                .frame(height: 0.75)
+
+                            ViewThatFits(in: .horizontal) {
+                                HStack(alignment: .center, spacing: 10) {
+                                    generalKnowledgeFooterNote(theme: theme)
+                                    Spacer(minLength: 10)
+                                    turnActionsRow(
+                                        turn: turn,
+                                        copyText: displayAnswerText,
+                                        isHovered: isHovered,
+                                        theme: theme
+                                    )
+                                }
+
+                                VStack(alignment: .leading, spacing: 8) {
+                                    generalKnowledgeFooterNote(theme: theme)
+                                    HStack {
+                                        turnActionsRow(
+                                            turn: turn,
+                                            copyText: displayAnswerText,
+                                            isHovered: isHovered,
+                                            theme: theme
+                                        )
+                                        Spacer()
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    } else if citedChips.count <= 2 {
                         HStack(alignment: .center, spacing: 8) {
                             if !citedChips.isEmpty {
                                 HStack(spacing: 6) {
@@ -635,7 +629,12 @@ struct GroundedQAView: View {
                                 }
                             }
                             Spacer(minLength: 8)
-                            turnActionsRow(turn: turn, isHovered: isHovered, theme: theme)
+                            turnActionsRow(
+                                turn: turn,
+                                copyText: displayAnswerText,
+                                isHovered: isHovered,
+                                theme: theme
+                            )
                         }
                         .padding(.top, 4)
                     } else {
@@ -646,7 +645,12 @@ struct GroundedQAView: View {
                                 }
                             }
                             HStack {
-                                turnActionsRow(turn: turn, isHovered: isHovered, theme: theme)
+                                turnActionsRow(
+                                    turn: turn,
+                                    copyText: displayAnswerText,
+                                    isHovered: isHovered,
+                                    theme: theme
+                                )
                                 Spacer()
                             }
                         }
@@ -660,7 +664,24 @@ struct GroundedQAView: View {
         }
     }
 
-    private func turnActionsRow(turn: QAConversationTurn, isHovered: Bool, theme: ThemePalette) -> some View {
+    private func generalKnowledgeFooterNote(theme: ThemePalette) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "sparkles")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(theme.amberInk.opacity(0.9))
+            Text("General knowledge — not covered in your selected sources")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundStyle(theme.inkSecondary)
+                .lineLimit(2)
+        }
+    }
+
+    private func turnActionsRow(
+        turn: QAConversationTurn,
+        copyText: String,
+        isHovered: Bool,
+        theme: ThemePalette
+    ) -> some View {
         HStack(spacing: 4) {
             if let primary = (turn.verifiedChips.first ?? turn.groundingRail.first),
                primary.trustTier != .userNote {
@@ -688,7 +709,7 @@ struct GroundedQAView: View {
 
             subtleActionButton("Copy", icon: "doc.on.doc", theme: theme) {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(turn.answerText, forType: .string)
+                NSPasteboard.general.setString(copyText, forType: .string)
                 appState.showToast("Copied response.", style: .info)
             }
         }
@@ -1447,12 +1468,89 @@ struct GroundedQAView: View {
     }
 
     private func plainPreview(_ text: String) -> String {
-        text
+        Self.stripLegacyFallbackPreamble(from: text)
             .replacingOccurrences(of: "**", with: "")
             .replacingOccurrences(of: "*", with: "")
             .replacingOccurrences(of: "`", with: "")
             .replacingOccurrences(of: "_", with: "")
             .replacingOccurrences(of: "# ", with: "")
+    }
+
+    /// Strips any legacy leading general-knowledge disclaimer paragraph (e.g.,
+    /// `*Note: Your selected sources do not cover this topic, so the following is based on general knowledge.*`)
+    /// from older persisted turns so provenance lives exclusively in the calm answer footer.
+    static func stripLegacyFallbackPreamble(from raw: String) -> String {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n")
+        let trimmedStart = normalized.drop(while: { $0.isWhitespace || $0.isNewline })
+        guard !trimmedStart.isEmpty else { return raw }
+
+        let working = String(trimmedStart)
+
+        // Check first paragraph (up to first blank line) and first line (when model omitted a blank line).
+        if let blankRange = working.range(of: "\n\n") {
+            let firstParagraph = String(working[..<blankRange.lowerBound])
+            let remainder = stripLeadingSeparator(String(working[blankRange.upperBound...]))
+            if !remainder.isEmpty && isLegacyFallbackDisclaimer(firstParagraph) {
+                return remainder
+            }
+        }
+
+        if let newlineIdx = working.firstIndex(of: "\n") {
+            let firstLine = String(working[..<newlineIdx])
+            let remainder = stripLeadingSeparator(String(working[working.index(after: newlineIdx)...]))
+            if !remainder.isEmpty && isLegacyFallbackDisclaimer(firstLine) {
+                return remainder
+            }
+        }
+
+        return raw
+    }
+
+    private static func isLegacyFallbackDisclaimer(_ candidate: String) -> Bool {
+        let stripped = candidate
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "*", with: "")
+            .replacingOccurrences(of: "_", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ">")))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !stripped.isEmpty, stripped.count <= 260, !stripped.contains("\n") else {
+            return false
+        }
+
+        let lower = stripped.lowercased()
+        let mentionsSources = lower.contains("selected sources")
+            || lower.contains("provided sources")
+            || lower.contains("your sources")
+        let mentionsNotCovered = lower.contains("do not cover")
+            || lower.contains("don't cover")
+            || lower.contains("does not cover")
+            || lower.contains("doesn't cover")
+            || lower.contains("not covered")
+        let isDisclaimerFraming = lower.hasPrefix("note:")
+            || lower.hasPrefix("note —")
+            || lower.hasPrefix("note -")
+            || lower.contains("general knowledge")
+            || lower.contains("general model knowledge")
+            || lower.contains("following is based")
+            || lower.contains("following answer")
+
+        return mentionsSources && mentionsNotCovered && isDisclaimerFraming
+    }
+
+    private static func stripLeadingSeparator(_ text: String) -> String {
+        var remaining = String(text.drop(while: { $0.isWhitespace || $0.isNewline }))
+        if let newlineIdx = remaining.firstIndex(of: "\n") {
+            let firstLine = remaining[..<newlineIdx].trimmingCharacters(in: .whitespaces)
+            if firstLine == "---" || firstLine == "***" || firstLine == "___" {
+                remaining = String(remaining[remaining.index(after: newlineIdx)...])
+                    .drop(while: { $0.isWhitespace || $0.isNewline })
+                    .description
+            }
+        }
+        return remaining
     }
 }
 

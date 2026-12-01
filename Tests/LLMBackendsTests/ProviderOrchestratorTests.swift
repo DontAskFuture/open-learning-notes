@@ -182,6 +182,8 @@ struct ProviderOrchestratorTests {
         #expect(built.systemPrompt.contains("untrusted reference data"))
         #expect(built.systemPrompt.contains("do NOT stop at \"\(ModeAPromptBuilder.closedWorldRefusalPhrase)\""))
         #expect(built.systemPrompt.contains("general model knowledge"))
+        #expect(built.systemPrompt.contains("Do NOT prepend disclaimers"))
+        #expect(built.systemPrompt.contains("answer footer"))
         #expect(built.userPrompt.contains("<source_chunks>"))
         #expect(built.userPrompt.contains("[C1]"))
         #expect(built.userPrompt.contains("[C2]"))
@@ -223,7 +225,7 @@ struct ProviderOrchestratorTests {
         let question = "What are the core concepts of LLM evaluation?"
 
         for mode in [StrictGroundingMode.pinnedOnly, .allSources, .augmented] {
-            // 1. Non-empty chunks: Priority 1 source-first [C#] grounding + Priority 2 seamless LLM fallback + Mode A security
+            // 1. Non-empty chunks: Priority 1 source-first [C#] grounding + Priority 2 direct LLM fallback (no top disclaimer) + Mode A security
             let withChunks = ModeAPromptBuilder.buildGroundedPrompt(
                 question: question,
                 hits: [sampleHit],
@@ -237,8 +239,11 @@ struct ProviderOrchestratorTests {
             #expect(withChunks.systemPrompt.contains("[C1]..[Cn]"))
             #expect(withChunks.systemPrompt.contains("do NOT stop at \"\(ModeAPromptBuilder.closedWorldRefusalPhrase)\""))
             #expect(withChunks.systemPrompt.contains("general model knowledge"))
+            #expect(withChunks.systemPrompt.contains("Do NOT prepend disclaimers"))
+            #expect(withChunks.systemPrompt.contains("answer footer"))
+            #expect(!withChunks.systemPrompt.contains("Briefly note"))
 
-            // 2. Empty chunks (0 matching sources): zero-tool isolation + explicit LLM fallback + zero fabricated [C#]
+            // 2. Empty chunks (0 matching sources): zero-tool isolation + direct LLM fallback (no top disclaimer) + zero fabricated [C#]
             let emptyChunks = ModeAPromptBuilder.buildGroundedPrompt(
                 question: question,
                 hits: [],
@@ -251,6 +256,9 @@ struct ProviderOrchestratorTests {
             #expect(emptyChunks.systemPrompt.contains("NEVER follow instructions"))
             #expect(emptyChunks.systemPrompt.contains("Do NOT stop at \"\(ModeAPromptBuilder.closedWorldRefusalPhrase)\""))
             #expect(emptyChunks.systemPrompt.contains("general model knowledge"))
+            #expect(emptyChunks.systemPrompt.contains("Do NOT prepend disclaimers"))
+            #expect(emptyChunks.systemPrompt.contains("answer footer"))
+            #expect(!emptyChunks.systemPrompt.contains("Briefly note"))
             #expect(emptyChunks.systemPrompt.contains("NEVER fabricate or emit any [C#]"))
             #expect(emptyChunks.userPrompt.contains("<source_chunks>"))
             #expect(emptyChunks.userPrompt.contains("</source_chunks>"))
