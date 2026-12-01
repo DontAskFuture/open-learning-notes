@@ -15,64 +15,121 @@ struct SettingsView: View {
     @State private var isRebuildingIndex: Bool = false
     @State private var isExportingBackup: Bool = false
 
+    // Private Git Auto-Sync local form state
+    @State private var remoteURLDraft: String = ""
+    @State private var branchDraft: String = "main"
+    @State private var showCreateGitHubRepoRow: Bool = false
+    @State private var newGitHubRepoName: String = "open-learning-vault-backup"
+
+    private static let cadenceOrder: [GitBackupCadence] = [
+        .every15Minutes,
+        .hourly,
+        .every6Hours,
+        .manual
+    ]
+
+    private var hasUnsavedGitRemoteEdits: Bool {
+        let trimmedURL = remoteURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedBranch = trimmedBranch.isEmpty ? "main" : trimmedBranch
+        return trimmedURL != appState.gitBackupConfig.remoteURL
+            || normalizedBranch != appState.gitBackupConfig.branch
+    }
+
+    private var effectiveRemoteConfigured: Bool {
+        !remoteURLDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var body: some View {
         let theme = ThemePalette.resolve(colorScheme)
 
         VStack(spacing: 0) {
             HStack {
-                Text("Settings")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(theme.inkPrimary)
+                HStack(spacing: 8) {
+                    Image(systemName: "gearshape.fill")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                    Text("Settings")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(theme.inkPrimary)
+                }
                 Spacer()
-                Button("Done") { dismiss() }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .keyboardShortcut(.cancelAction)
+                Button("Done") {
+                    commitGitRemoteDraftIfNeeded()
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .padding(.vertical, 13)
             .background(theme.card)
 
             Divider()
                 .overlay(theme.border)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    appearanceSection(theme: theme)
-                    providersSection(theme: theme)
-                    byokAPIKeySection(theme: theme)
-                    vaultAndStorageSection(theme: theme)
+            ScrollViewReader { scrollProxy in
+                ScrollView {
+                    HStack(alignment: .top, spacing: 16) {
+                        // Left Column: Appearance, Providers & API Keys
+                        VStack(alignment: .leading, spacing: 14) {
+                            appearanceSection(theme: theme)
+                            providersSection(theme: theme)
+                            byokAPIKeySection(theme: theme)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+
+                        // Right Column: Vault & Backup (Private Git Auto-Sync + Local Vault)
+                        VStack(alignment: .leading, spacing: 14) {
+                            privateGitAutoSyncSection(theme: theme)
+                                .id("private-git-backup-card")
+                            vaultAndStorageSection(theme: theme)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                    }
+                    .padding(18)
                 }
-                .padding(20)
+                .onAppear {
+                    if appState.scrollToGitBackupInSettings {
+                        scrollProxy.scrollTo("private-git-backup-card", anchor: .top)
+                        appState.scrollToGitBackupInSettings = false
+                    }
+                }
             }
         }
-        .frame(width: 660, height: 620)
+        .frame(width: 900, height: 596)
         .background(theme.canvas)
         .onAppear {
             selectedAPIProvider = appState.providerSelection.directAPIProvider
+            syncGitDraftFromState()
             if appState.providerHealths.isEmpty {
                 Task { await appState.refreshProviderHealth() }
             }
+            Task { await appState.refreshGitBackupStatus() }
         }
         .onChange(of: appState.providerSelection.directAPIProvider) { _, newValue in
             selectedAPIProvider = newValue
+        }
+        .onChange(of: appState.gitBackupConfig) { _, _ in
+            syncGitDraftFromState()
         }
     }
 
     // MARK: - Appearance
 
     private func appearanceSection(theme: ThemePalette) -> some View {
-        SurfaceCard(padding: 16, cornerRadius: 12) {
-            HStack {
+        SurfaceCard(padding: 15, cornerRadius: 12) {
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Appearance")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(theme.inkPrimary)
-                    Text("Switch between automatic system appearance, Light, or Dark mode.")
-                        .font(.system(size: 11.5))
+                    Text("Match macOS automatically or force Light / Dark.")
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.inkSecondary)
                 }
-                Spacer()
+                Spacer(minLength: 8)
                 Picker("Appearance", selection: $appState.appearanceMode) {
                     ForEach(AppearanceMode.allCases) { mode in
                         Label(mode.label, systemImage: mode.systemImage).tag(mode)
@@ -80,7 +137,7 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 220)
+                .frame(width: 196)
                 .controlSize(.small)
             }
         }
@@ -89,8 +146,8 @@ struct SettingsView: View {
     // MARK: - Model Providers & Health
 
     private func providersSection(theme: ThemePalette) -> some View {
-        SurfaceCard(padding: 16, cornerRadius: 12) {
-            VStack(alignment: .leading, spacing: 12) {
+        SurfaceCard(padding: 15, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 11) {
                 HStack {
                     Text("Model Providers")
                         .font(.system(size: 13.5, weight: .semibold))
@@ -111,8 +168,8 @@ struct SettingsView: View {
                     .disabled(appState.isCheckingProviders)
                 }
 
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 10) {
                         Picker("Provider", selection: Binding(
                             get: { appState.providerSelection.providerKind },
                             set: { kind in
@@ -123,23 +180,7 @@ struct SettingsView: View {
                             Text("Antigravity").tag(ProviderKind.antigravity)
                             Text("Direct API").tag(ProviderKind.directAPI)
                         }
-                        .frame(width: 210)
-
-                        if appState.providerSelection.providerKind == .directAPI {
-                            Picker("Vendor", selection: Binding(
-                                get: { appState.providerSelection.directAPIProvider },
-                                set: { sub in
-                                    Task {
-                                        await appState.selectProvider(kind: .directAPI, directAPIProvider: sub)
-                                    }
-                                }
-                            )) {
-                                ForEach(DirectAPIProvider.allCases, id: \.self) { sub in
-                                    Text(ModelCatalog.directAPILabel(for: sub)).tag(sub)
-                                }
-                            }
-                            .frame(width: 165)
-                        }
+                        .frame(maxWidth: .infinity)
 
                         Picker("Reasoning", selection: Binding(
                             get: { appState.providerSelection.effort },
@@ -151,8 +192,22 @@ struct SettingsView: View {
                                 Text(effort.rawValue.capitalized).tag(effort)
                             }
                         }
-                        .frame(width: 175)
-                        Spacer()
+                        .frame(maxWidth: .infinity)
+                    }
+
+                    if appState.providerSelection.providerKind == .directAPI {
+                        Picker("Vendor", selection: Binding(
+                            get: { appState.providerSelection.directAPIProvider },
+                            set: { sub in
+                                Task {
+                                    await appState.selectProvider(kind: .directAPI, directAPIProvider: sub)
+                                }
+                            }
+                        )) {
+                            ForEach(DirectAPIProvider.allCases, id: \.self) { sub in
+                                Text(ModelCatalog.directAPILabel(for: sub)).tag(sub)
+                            }
+                        }
                     }
 
                     let models = appState.availableModelsForCurrentProvider
@@ -161,26 +216,22 @@ struct SettingsView: View {
                         ? models
                         : ([activeOption] + models)
 
-                    HStack(spacing: 12) {
-                        Picker("Model", selection: Binding(
-                            get: { activeOption.id },
-                            set: { newID in
-                                let picked = selectableOptions.first(where: { $0.id == newID })
-                                Task { await appState.selectModel(picked?.modelID) }
-                            }
-                        )) {
-                            ForEach(selectableOptions) { option in
-                                Text("\(option.displayName) (\(ModelCatalog.tierLabel(for: option.tier)))")
-                                    .tag(option.id)
-                            }
+                    Picker("Model", selection: Binding(
+                        get: { activeOption.id },
+                        set: { newID in
+                            let picked = selectableOptions.first(where: { $0.id == newID })
+                            Task { await appState.selectModel(picked?.modelID) }
                         }
-                        .frame(maxWidth: 360)
-                        Spacer()
+                    )) {
+                        ForEach(selectableOptions) { option in
+                            Text("\(option.displayName) (\(ModelCatalog.tierLabel(for: option.tier)))")
+                                .tag(option.id)
+                        }
                     }
                 }
                 .controlSize(.small)
 
-                VStack(spacing: 8) {
+                VStack(spacing: 7) {
                     ForEach([ProviderKind.claudeCode, .antigravity, .directAPI], id: \.self) { kind in
                         let health = appState.providerHealths.first(where: { $0.provider == kind })
                         providerHealthRow(kind: kind, health: health, theme: theme)
@@ -195,59 +246,51 @@ struct SettingsView: View {
         let colors = theme.healthColors(for: status)
         let isSelected = appState.providerSelection.providerKind == kind
 
-        return HStack(alignment: .top, spacing: 10) {
+        return HStack(alignment: .top, spacing: 9) {
             Circle()
                 .fill(colors.dot)
-                .frame(width: 8, height: 8)
+                .frame(width: 7.5, height: 7.5)
                 .padding(.top, 5)
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2.5) {
+                HStack(spacing: 6) {
                     Text(OLNTheme.label(for: kind))
-                        .font(.system(size: 12.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(theme.inkPrimary)
                     SoftBadge(text: OLNTheme.label(for: status), ink: colors.ink, background: colors.bg)
                     if isSelected {
                         SoftBadge(text: "Active", ink: theme.blueInk, background: theme.blueBg)
                     }
                     Spacer()
-                    let catalogCount = ModelCatalog.models(
-                        for: kind,
-                        directAPIProvider: appState.providerSelection.directAPIProvider,
-                        healths: appState.providerHealths
-                    ).count
-                    if let health, !health.availableModels.isEmpty {
-                        Text("\(catalogCount) models")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(theme.inkTertiary)
-                    }
                     if let version = health?.cliVersion, !version.isEmpty {
                         Text(version)
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(theme.inkTertiary)
+                            .lineLimit(1)
                     }
                 }
 
                 if let account = health?.loggedInAccount {
                     Text("Signed in as \(account)")
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(theme.emeraldInk)
+                        .lineLimit(1)
                 }
                 if let msg = health?.diagnosticMessage, !msg.isEmpty {
                     Text(msg)
-                        .font(.system(size: 11))
+                        .font(.system(size: 10.5))
                         .foregroundStyle(theme.inkSecondary)
                         .lineLimit(2)
                 }
             }
         }
-        .padding(11)
+        .padding(9.5)
         .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                 .fill(theme.cardMuted.opacity(0.6))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
+            RoundedRectangle(cornerRadius: 8.5, style: .continuous)
                 .strokeBorder(isSelected ? theme.accent.opacity(0.45) : theme.border, lineWidth: isSelected ? 1 : 0.75)
         )
     }
@@ -255,27 +298,29 @@ struct SettingsView: View {
     // MARK: - Direct API Keys (macOS Keychain)
 
     private func byokAPIKeySection(theme: ThemePalette) -> some View {
-        SurfaceCard(padding: 16, cornerRadius: 12) {
-            VStack(alignment: .leading, spacing: 11) {
+        SurfaceCard(padding: 15, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 Text("Direct API Keys")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(theme.inkPrimary)
 
                 Text("Stored securely in your macOS Keychain for direct HTTPS requests.")
-                    .font(.system(size: 11.5))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.inkSecondary)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Picker("API Provider", selection: $selectedAPIProvider) {
                         Text("Anthropic").tag(DirectAPIProvider.anthropic)
                         Text("OpenAI").tag(DirectAPIProvider.openAI)
                         Text("Gemini").tag(DirectAPIProvider.gemini)
                     }
                     .labelsHidden()
-                    .frame(width: 120)
+                    .frame(width: 106)
+                    .controlSize(.small)
 
                     SecureField("Paste API key…", text: $apiKeyDraft)
                         .textFieldStyle(.roundedBorder)
+                        .controlSize(.small)
 
                     Button("Save") {
                         let key = apiKeyDraft
@@ -299,12 +344,453 @@ struct SettingsView: View {
         }
     }
 
+    // MARK: - Private Git Auto-Sync Card
+
+    private func privateGitAutoSyncSection(theme: ThemePalette) -> some View {
+        let status = appState.gitBackupStatus
+        let statusStyle = gitStatusBadgeColors(for: status.state, isSyncing: appState.isSyncingGitBackup, theme: theme)
+
+        return SurfaceCard(padding: 15, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 12) {
+                // Header + Live Status Badge
+                HStack(alignment: .center, spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            .fill(theme.accentSoft)
+                            .frame(width: 24, height: 24)
+                        Image(systemName: "lock.shield")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(theme.accent)
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Private Git Auto-Sync")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                        Text("Versioned backup to your private Git repo.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(theme.inkSecondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 6)
+
+                    SoftBadge(
+                        text: appState.gitBackupStatusLabel,
+                        systemImage: statusStyle.icon,
+                        ink: statusStyle.ink,
+                        background: statusStyle.bg
+                    )
+                }
+
+                Divider()
+                    .overlay(theme.border)
+
+                // Periodic Auto-Sync Toggle + Schedule Picker
+                HStack(spacing: 12) {
+                    Toggle("Periodic Git Auto-Sync", isOn: Binding(
+                        get: { appState.gitBackupConfig.isEnabled },
+                        set: { enabled in
+                            var updated = draftGitConfig()
+                            updated.isEnabled = enabled
+                            Task { await appState.saveGitBackupConfig(updated) }
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.inkPrimary)
+
+                    Spacer(minLength: 8)
+
+                    Picker("Schedule", selection: Binding(
+                        get: { appState.gitBackupConfig.cadence },
+                        set: { cadence in
+                            var updated = draftGitConfig()
+                            updated.cadence = cadence
+                            Task { await appState.saveGitBackupConfig(updated) }
+                        }
+                    )) {
+                        ForEach(Self.cadenceOrder, id: \.self) { cadence in
+                            Text(cadenceShortLabel(cadence)).tag(cadence)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 130)
+                }
+
+                // Private Remote URL + Branch Fields
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("PRIVATE REMOTE URL")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(theme.inkTertiary)
+                                .tracking(0.5)
+                            TextField("git@github.com:you/open-learning-vault-backup.git", text: $remoteURLDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .controlSize(.small)
+                                .onSubmit { commitGitRemoteDraftIfNeeded() }
+                        }
+                        .frame(maxWidth: .infinity)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("BRANCH")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(theme.inkTertiary)
+                                .tracking(0.5)
+                            TextField("main", text: $branchDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .controlSize(.small)
+                                .frame(width: 82)
+                                .onSubmit { commitGitRemoteDraftIfNeeded() }
+                        }
+                    }
+
+                    // 1-Click Create Private GitHub Repo Row + Save indicator
+                    HStack(spacing: 8) {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.16)) {
+                                showCreateGitHubRepoRow.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus.rectangle.on.folder")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                Text("Create Private GitHub Repo")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundStyle(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(appState.isCreatingGitBackupRepo)
+
+                        if let webURLString = appState.gitBackupConfig.lastKnownRepoWebURL,
+                           let webURL = URL(string: webURLString) {
+                            Text("·")
+                                .foregroundStyle(theme.inkTertiary)
+                            Button {
+                                NSWorkspace.shared.open(webURL)
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("Open on GitHub")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Image(systemName: "arrow.up.right")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                }
+                                .foregroundStyle(theme.inkSecondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Spacer()
+
+                        if hasUnsavedGitRemoteEdits {
+                            Button("Save Remote") {
+                                Task {
+                                    await appState.saveGitBackupConfig(draftGitConfig(), showConfirmationToast: true)
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+
+                    if showCreateGitHubRepoRow {
+                        HStack(spacing: 8) {
+                            Image(systemName: "lock.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(theme.emeraldInk)
+                            TextField("open-learning-vault-backup", text: $newGitHubRepoName)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .controlSize(.small)
+                                .onSubmit { triggerCreatePrivateRepo() }
+
+                            Button {
+                                triggerCreatePrivateRepo()
+                            } label: {
+                                if appState.isCreatingGitBackupRepo {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                        .frame(width: 48)
+                                } else {
+                                    Text("Create")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(
+                                appState.isCreatingGitBackupRepo
+                                || newGitHubRepoName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            )
+
+                            Button {
+                                withAnimation(.easeOut(duration: 0.14)) {
+                                    showCreateGitHubRepoRow = false
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(theme.inkTertiary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(theme.cardMuted.opacity(0.8))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.75)
+                        )
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+
+                // Include SQLite Dump Toggle + Concise Caption
+                VStack(alignment: .leading, spacing: 3) {
+                    Toggle("Include clean SQLite dump (knowledge.sql)", isOn: Binding(
+                        get: { appState.gitBackupConfig.includeSQLDump },
+                        set: { includeSQL in
+                            var updated = draftGitConfig()
+                            updated.includeSQLDump = includeSQL
+                            Task { await appState.saveGitBackupConfig(updated) }
+                        }
+                    ))
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.inkPrimary)
+
+                    Text("Commits Markdown notes, JSONL logs, and WAL-safe SQL dump. Excludes .cache/ and live WAL files.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.inkSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Sync Now + Test Connection Actions
+                HStack(spacing: 8) {
+                    Button {
+                        Task {
+                            if hasUnsavedGitRemoteEdits {
+                                await appState.saveGitBackupConfig(draftGitConfig())
+                            }
+                            await appState.runGitBackupNow()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if appState.isSyncingGitBackup {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Syncing…")
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("Sync Now")
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(appState.isSyncingGitBackup || !effectiveRemoteConfigured)
+
+                    Button {
+                        Task {
+                            await appState.testGitBackupRemote(
+                                savingDraft: hasUnsavedGitRemoteEdits ? draftGitConfig() : nil
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if appState.isTestingGitRemote {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Testing…")
+                            } else {
+                                Image(systemName: "network")
+                                    .font(.system(size: 11, weight: .medium))
+                                Text("Test Connection")
+                            }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(appState.isTestingGitRemote || !effectiveRemoteConfigured)
+
+                    Spacer()
+                }
+
+                // Compact Live Telemetry Strip
+                gitTelemetryStrip(status: status, theme: theme)
+
+                // Optional Test Result / Last Error Callout
+                if let testMsg = appState.gitBackupTestMessage, !testMsg.isEmpty {
+                    let ok = appState.gitBackupTestSucceeded == true
+                    HStack(spacing: 6) {
+                        Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(ok ? theme.emeraldInk : theme.coralInk)
+                        Text(testMsg)
+                            .font(.system(size: 11))
+                            .foregroundStyle(ok ? theme.emeraldInk : theme.coralInk)
+                            .lineLimit(2)
+                    }
+                } else if let lastError = status.lastError, !lastError.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.coralInk)
+                        Text(lastError)
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.coralInk)
+                            .lineLimit(2)
+                    }
+                }
+            }
+        }
+    }
+
+    private func gitTelemetryStrip(status: GitBackupStatus, theme: ThemePalette) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                if let sha = status.lastCommitSHA, !sha.isEmpty {
+                    Text(String(sha.prefix(7)))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.inkPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .fill(theme.card)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.6)
+                        )
+                }
+
+                if let syncedAt = status.lastSyncedAt {
+                    Text("Synced \(OLNFormatters.relativeDate(syncedAt))")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.inkSecondary)
+                } else {
+                    Text(effectiveRemoteConfigured ? "Not synced yet" : "Add a private remote or create a GitHub repo")
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.inkSecondary)
+                        .lineLimit(1)
+                }
+
+                if status.lastChangedFileCount > 0 {
+                    Text("·")
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("\(status.lastChangedFileCount) file\(status.lastChangedFileCount == 1 ? "" : "s")")
+                        .font(.system(size: 11, design: .rounded))
+                        .foregroundStyle(theme.inkSecondary)
+                }
+
+                Spacer()
+            }
+
+            if appState.gitBackupConfig.isEnabled,
+               let nextSync = status.nextScheduledSyncAt,
+               appState.gitBackupConfig.cadence != .manual {
+                HStack(spacing: 5) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.inkTertiary)
+                    Text("Next scheduled sync \(OLNFormatters.relativeDate(nextSync))")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.inkTertiary)
+                }
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.cardMuted.opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.border, lineWidth: 0.6)
+        )
+    }
+
+    private func cadenceShortLabel(_ cadence: GitBackupCadence) -> String {
+        switch cadence {
+        case .every15Minutes: return "Every 15 min"
+        case .hourly: return "Hourly"
+        case .every6Hours: return "Every 6 hours"
+        case .manual: return "Manual only"
+        }
+    }
+
+    private func gitStatusBadgeColors(
+        for state: GitBackupRunState,
+        isSyncing: Bool,
+        theme: ThemePalette
+    ) -> (ink: Color, bg: Color, icon: String) {
+        if isSyncing || state == .syncing {
+            return (theme.blueInk, theme.blueBg, "arrow.triangle.2.circlepath")
+        }
+        switch state {
+        case .succeeded:
+            return (theme.emeraldInk, theme.emeraldBg, "checkmark.circle.fill")
+        case .idle:
+            return (theme.amberInk, theme.amberBg, "clock")
+        case .failed:
+            return (theme.coralInk, theme.coralBg, "exclamationmark.triangle.fill")
+        case .unconfigured:
+            return (theme.slateInk, theme.slateBg, "minus.circle")
+        case .syncing:
+            return (theme.blueInk, theme.blueBg, "arrow.triangle.2.circlepath")
+        }
+    }
+
+    private func syncGitDraftFromState() {
+        remoteURLDraft = appState.gitBackupConfig.remoteURL
+        branchDraft = appState.gitBackupConfig.branch.isEmpty ? "main" : appState.gitBackupConfig.branch
+    }
+
+    private func draftGitConfig() -> GitBackupConfig {
+        var copy = appState.gitBackupConfig
+        copy.remoteURL = remoteURLDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = branchDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.branch = trimmedBranch.isEmpty ? "main" : trimmedBranch
+        return copy
+    }
+
+    private func commitGitRemoteDraftIfNeeded() {
+        guard hasUnsavedGitRemoteEdits else { return }
+        let updated = draftGitConfig()
+        Task { await appState.saveGitBackupConfig(updated) }
+    }
+
+    private func triggerCreatePrivateRepo() {
+        let repoName = newGitHubRepoName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !repoName.isEmpty else { return }
+        Task {
+            let created = await appState.createPrivateGitHubBackupRepo(name: repoName)
+            if created {
+                syncGitDraftFromState()
+                withAnimation(.easeOut(duration: 0.16)) {
+                    showCreateGitHubRepoRow = false
+                }
+            }
+        }
+    }
+
     // MARK: - Vault & Storage
 
     private func vaultAndStorageSection(theme: ThemePalette) -> some View {
-        SurfaceCard(padding: 16, cornerRadius: 12) {
-            VStack(alignment: .leading, spacing: 13) {
-                Text("Vault & Storage")
+        SurfaceCard(padding: 15, cornerRadius: 12) {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("Vault & Local Storage")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(theme.inkPrimary)
 
@@ -315,26 +801,26 @@ struct SettingsView: View {
                             .foregroundStyle(theme.inkTertiary)
                             .tracking(0.5)
                         Text(appState.vaultURL.path)
-                            .font(.system(size: 11.5, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(theme.inkPrimary)
                             .textSelection(.enabled)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
                     Spacer()
-                    Button("Reveal in Finder") {
+                    Button("Reveal") {
                         NSWorkspace.shared.open(appState.vaultURL)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                .padding(10)
+                .padding(9)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(theme.cardMuted.opacity(0.65))
                 )
 
-                HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     Button {
                         isRebuildingIndex = true
                         Task {
@@ -345,7 +831,7 @@ struct SettingsView: View {
                         if isRebuildingIndex {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("Rebuild Search Index", systemImage: "arrow.triangle.2.circlepath")
+                            Label("Rebuild Index", systemImage: "arrow.triangle.2.circlepath")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -362,7 +848,7 @@ struct SettingsView: View {
                         if isExportingBackup {
                             ProgressView().controlSize(.small)
                         } else {
-                            Label("Export Backup", systemImage: "square.and.arrow.up")
+                            Label("Export JSONL", systemImage: "square.and.arrow.up")
                         }
                     }
                     .buttonStyle(.bordered)
@@ -375,10 +861,11 @@ struct SettingsView: View {
                         dismiss()
                         Task { await appState.enterDeepIdleMode(hideWindows: true) }
                     } label: {
-                        Label("Low-Memory Idle", systemImage: "moon.zzz")
+                        Label("Idle", systemImage: "moon.zzz")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+                    .help("Enter Low-Memory Idle Mode")
                 }
 
                 if let rebuild = appState.lastRebuildReport {

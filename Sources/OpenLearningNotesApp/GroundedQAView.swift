@@ -352,14 +352,34 @@ struct GroundedQAView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 26) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(appState.activeNotebook?.title ?? "Ask your sources")
-                        .font(.system(size: 24, weight: .semibold))
-                        .foregroundStyle(theme.inkPrimary)
-                        .tracking(-0.4)
+                    let project = appState.activeNotebookDTO
+                    let projectTint = Color(hexString: project?.accentColorHex ?? "#3B82F6", fallback: theme.accent)
+
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(projectTint.opacity(theme.isDark ? 0.20 : 0.13))
+                                .frame(width: 32, height: 32)
+                            Image(systemName: project?.iconName ?? "folder")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(projectTint)
+                        }
+
+                        Text(project?.title ?? "Ask your sources")
+                            .font(.system(size: 24, weight: .semibold))
+                            .foregroundStyle(theme.inkPrimary)
+                            .tracking(-0.4)
+                    }
+
+                    if let summary = project?.summary, !summary.isEmpty {
+                        Text(summary)
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(theme.inkSecondary)
+                    }
 
                     Text("Answers stay grounded in your \(appState.selectedSourcesCount) active source\(appState.selectedSourcesCount == 1 ? "" : "s") with clickable citations.")
-                        .font(.system(size: 14))
-                        .foregroundStyle(theme.inkSecondary)
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.inkTertiary)
                 }
 
                 LazyVGrid(

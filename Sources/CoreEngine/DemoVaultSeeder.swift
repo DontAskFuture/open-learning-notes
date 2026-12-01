@@ -42,12 +42,15 @@ public enum DemoVaultSeeder {
             accentColorHex: "#10B981"
         )
 
-        // 1. Create Starter Notebook 1 inside Project 1 ("Systems Engineering")
+        // 1. Create Starter Project / Notebook 1
         let notebookDTO = try await engine.createNotebook(
             CreateNotebookRequestDTO(
                 title: starterNotebookTitle,
                 slug: starterNotebookSlug,
                 projectID: systemsProject.id,
+                summary: "Actor isolation, structured concurrency, SQLite WAL & FTS5 internals.",
+                iconName: "cpu",
+                accentColorHex: "#3B82F6",
                 defaultTargetRetention: 0.90,
                 dailyNewCardLimit: 15,
                 strictGroundingMode: .allSources
@@ -804,6 +807,9 @@ public enum DemoVaultSeeder {
                 title: posixNotebookTitle,
                 slug: posixNotebookSlug,
                 projectID: project.id,
+                summary: "Process-group teardown, Mode A isolation, and CLI sandboxing.",
+                iconName: "terminal",
+                accentColorHex: "#8B5CF6",
                 defaultTargetRetention: 0.90,
                 dailyNewCardLimit: 12,
                 strictGroundingMode: .allSources
@@ -868,6 +874,9 @@ public enum DemoVaultSeeder {
                 title: hybridRetrievalNotebookTitle,
                 slug: hybridRetrievalNotebookSlug,
                 projectID: project.id,
+                summary: "Local BM25 + SIMD embeddings and Reciprocal Rank Fusion.",
+                iconName: "sparkles",
+                accentColorHex: "#10B981",
                 defaultTargetRetention: 0.90,
                 dailyNewCardLimit: 15,
                 strictGroundingMode: .allSources

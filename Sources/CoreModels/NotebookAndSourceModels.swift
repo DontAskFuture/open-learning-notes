@@ -9,6 +9,9 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
     public var projectID: ULID?
     public var slug: String
     public var title: String
+    public var summary: String
+    public var iconName: String
+    public var accentColorHex: String
     public var vaultRelPath: String
     public var defaultTargetRetention: Double
     public var dailyNewCardLimit: Int
@@ -22,6 +25,9 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
         projectID: ULID? = nil,
         slug: String,
         title: String,
+        summary: String = "",
+        iconName: String = "folder",
+        accentColorHex: String = "#3B82F6",
         vaultRelPath: String,
         defaultTargetRetention: Double = 0.90,
         dailyNewCardLimit: Int = 15,
@@ -34,6 +40,9 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
         self.projectID = projectID
         self.slug = slug
         self.title = title
+        self.summary = summary
+        self.iconName = iconName
+        self.accentColorHex = accentColorHex
         self.vaultRelPath = vaultRelPath
         self.defaultTargetRetention = defaultTargetRetention
         self.dailyNewCardLimit = dailyNewCardLimit
@@ -41,6 +50,41 @@ public struct Notebook: Identifiable, Codable, Sendable, Hashable {
         self.includeUserNotesInRAG = includeUserNotesInRAG
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case projectID
+        case slug
+        case title
+        case summary
+        case iconName
+        case accentColorHex
+        case vaultRelPath
+        case defaultTargetRetention
+        case dailyNewCardLimit
+        case strictGroundingMode
+        case includeUserNotesInRAG
+        case createdAt
+        case updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(ULID.self, forKey: .id)
+        self.projectID = try container.decodeIfPresent(ULID.self, forKey: .projectID)
+        self.slug = try container.decode(String.self, forKey: .slug)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.iconName = try container.decodeIfPresent(String.self, forKey: .iconName) ?? "folder"
+        self.accentColorHex = try container.decodeIfPresent(String.self, forKey: .accentColorHex) ?? "#3B82F6"
+        self.vaultRelPath = try container.decode(String.self, forKey: .vaultRelPath)
+        self.defaultTargetRetention = try container.decode(Double.self, forKey: .defaultTargetRetention)
+        self.dailyNewCardLimit = try container.decode(Int.self, forKey: .dailyNewCardLimit)
+        self.strictGroundingMode = try container.decode(StrictGroundingMode.self, forKey: .strictGroundingMode)
+        self.includeUserNotesInRAG = try container.decode(Bool.self, forKey: .includeUserNotesInRAG)
+        self.createdAt = try container.decode(Date.self, forKey: .createdAt)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 }
 

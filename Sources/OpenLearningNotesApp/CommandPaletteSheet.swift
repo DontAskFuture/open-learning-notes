@@ -199,11 +199,17 @@ struct CommandPaletteSheet: View {
                             dismiss()
                             Task { await appState.createNewNote() }
                         }
-                        commandRow("New Project…", icon: "folder.badge.plus", shortcut: "⌥⌘N", theme: theme) {
+                        commandRow("New Project…", icon: "folder.badge.plus", shortcut: "⇧⌘N", theme: theme) {
                             dismiss()
                             appState.presentedProjectSheet = .create
                         }
-                        commandRow("Check Sources for Updates", icon: "arrow.triangle.2.circlepath", shortcut: "⇧⌘P", theme: theme) {
+                        if appState.isGitBackupRemoteConfigured {
+                            commandRow("Sync Vault to Git Now", icon: "arrow.triangle.2.circlepath", shortcut: "Git", theme: theme) {
+                                dismiss()
+                                Task { await appState.runGitBackupNow() }
+                            }
+                        }
+                        commandRow("Check Sources for Updates", icon: "arrow.clockwise", shortcut: "⇧⌘P", theme: theme) {
                             dismiss()
                             Task { await appState.pingAllSources() }
                         }

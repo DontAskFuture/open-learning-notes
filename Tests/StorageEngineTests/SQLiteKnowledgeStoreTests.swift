@@ -62,6 +62,9 @@ struct SQLiteKnowledgeStoreTests {
         var notebook = Notebook(
             slug: "swift-concurrency",
             title: "Swift Concurrency Mastery",
+            summary: "Actors, structured concurrency, and Sendable regions.",
+            iconName: "cpu",
+            accentColorHex: "#3B82F6",
             vaultRelPath: "notebooks/swift-concurrency",
             defaultTargetRetention: 0.92,
             dailyNewCardLimit: 20,
@@ -86,9 +89,16 @@ struct SQLiteKnowledgeStoreTests {
         }
 
         notebook.title = "Swift 6 Concurrency Mastery"
+        notebook.summary = "Updated summary for Swift 6."
+        notebook.iconName = "bolt"
+        notebook.accentColorHex = "#8B5CF6"
         notebook.updatedAt = baseDate.addingTimeInterval(60)
         try await store.updateNotebook(notebook)
-        #expect(try await store.fetchNotebook(id: notebook.id)?.title == "Swift 6 Concurrency Mastery")
+        let updatedNB = try #require(try await store.fetchNotebook(id: notebook.id))
+        #expect(updatedNB.title == "Swift 6 Concurrency Mastery")
+        #expect(updatedNB.summary == "Updated summary for Swift 6.")
+        #expect(updatedNB.iconName == "bolt")
+        #expect(updatedNB.accentColorHex == "#8B5CF6")
 
         // 2. Source & 3. WatchPolicy
         let snap1ID = ULID.generate()
@@ -844,11 +854,11 @@ struct SQLiteKnowledgeStoreTests {
         await reopenedStore.close()
     }
 
-    @Test("Schema v2: Project CRUD, notebook assignment, project deletion detachment & Conversation/Message persistence with cascade")
+    @Test("Schema v2+: Project CRUD, notebook assignment, project deletion detachment & Conversation/Message persistence with cascade")
     func projectAndConversationPersistenceCRUD() async throws {
         let store = try SQLiteKnowledgeStore(inMemory: true)
-        #expect(try await store.schemaVersion() == 2)
-        #expect(SQLiteKnowledgeStore.currentSchemaVersion == 2)
+        #expect(try await store.schemaVersion() == 3)
+        #expect(SQLiteKnowledgeStore.currentSchemaVersion == 3)
 
         let baseDate = Date(timeIntervalSince1970: 1_760_200_000)
 
@@ -1117,21 +1127,24 @@ struct SQLiteKnowledgeStoreTests {
             #expect(try !v1Conn.tableNames().contains("conversations"))
         }
 
-        // 2. Open the v1 database with SQLiteKnowledgeStore -> automatic v1 -> v2 migration!
+        // 2. Open the v1 database with SQLiteKnowledgeStore -> automatic v1 -> v2 -> v3 migration!
         let migratedStore = try SQLiteKnowledgeStore(databaseURL: dbURL)
-        #expect(try await migratedStore.schemaVersion() == 2)
+        #expect(try await migratedStore.schemaVersion() == 3)
         let tables = try await migratedStore.tableNames()
         #expect(tables.contains("projects"))
         #expect(tables.contains("conversations"))
         #expect(tables.contains("conversation_messages"))
 
-        // Existing v1 notebook and source must be 100% preserved with `projectID == nil`
+        // Existing v1 notebook and source must be 100% preserved with default v3 appearance fields
         var legacyNotebook = try #require(try await migratedStore.fetchNotebook(id: legacyNotebookID))
         #expect(legacyNotebook.title == "Legacy v1 Notebook")
         #expect(legacyNotebook.projectID == nil)
+        #expect(legacyNotebook.summary == "")
+        #expect(legacyNotebook.iconName == "folder")
+        #expect(legacyNotebook.accentColorHex == "#3B82F6")
         #expect(try await migratedStore.fetchSource(id: legacySourceID)?.title == "Legacy v1 Source")
 
-        // New v2 features must work seamlessly on migrated rows
+        // New v2/v3 features must work seamlessly on migrated rows
         let migratedProject = Project(
             slug: "upgraded-project",
             name: "Upgraded Project",
@@ -1153,16 +1166,203 @@ struct SQLiteKnowledgeStoreTests {
             ConversationMessage(
                 conversationID: conv.id,
                 role: .user,
-                contentMarkdown: "Testing persistence after v1 -> v2 migration."
+                contentMarkdown: "Testing persistence after v1 -> v3 migration."
             )
         )
         await migratedStore.close()
 
         // 3. Reopening a second time is strictly idempotent and retains migrated data
         let reopened = try SQLiteKnowledgeStore(databaseURL: dbURL)
-        #expect(try await reopened.schemaVersion() == 2)
+        #expect(try await reopened.schemaVersion() == 3)
         #expect(try await reopened.fetchNotebook(id: legacyNotebookID)?.projectID == migratedProject.id)
         #expect(try await reopened.listConversationMessages(conversationID: conv.id).count == 1)
+        await reopened.close()
+    }
+
+    @Test("Schema migration v2 -> v3 adds summary/icon_name/accent_color_hex, inherits legacy project appearance, and is idempotent")
+    func schemaMigrationV2ToV3InheritsProjectAppearanceAndRoundTrips() async throws {
+        let vaultURL = try makeTempVaultURL(prefix: "oln-migration-v2-v3")
+        defer { try? FileManager.default.removeItem(at: vaultURL) }
+
+        let dbURL = vaultURL.appendingPathComponent("state/knowledge.sqlite")
+        let projectAID = ULID.generate()
+        let projectBID = ULID.generate()
+        let notebookAID = ULID.generate()
+        let notebookBID = ULID.generate()
+        let unassignedNotebookID = ULID.generate()
+        let baseDate = Date(timeIntervalSince1970: 1_760_500_000)
+
+        // 1. Construct a genuine v2 SQLite database on disk (user_version = 2, `notebooks` has project_id
+        //    but NO summary / icon_name / accent_color_hex columns yet).
+        do {
+            let v2Conn = try SQLiteConnection(path: dbURL.path, configuration: .canonicalDefault)
+            defer { v2Conn.close() }
+
+            try v2Conn.inTransaction { conn in
+                try conn.execute(
+                    """
+                    CREATE TABLE projects (
+                        id TEXT PRIMARY KEY,
+                        slug TEXT NOT NULL UNIQUE,
+                        name TEXT NOT NULL,
+                        summary TEXT NOT NULL DEFAULT '',
+                        icon_name TEXT NOT NULL DEFAULT 'folder',
+                        accent_color_hex TEXT NOT NULL DEFAULT '#3B82F6',
+                        is_archived INTEGER NOT NULL DEFAULT 0,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    CREATE TABLE notebooks (
+                        id TEXT PRIMARY KEY,
+                        project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+                        slug TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        vault_rel_path TEXT NOT NULL,
+                        default_target_retention REAL NOT NULL,
+                        daily_new_card_limit INTEGER NOT NULL,
+                        strict_grounding_mode TEXT NOT NULL,
+                        include_user_notes_in_rag INTEGER NOT NULL DEFAULT 0,
+                        created_at REAL NOT NULL,
+                        updated_at REAL NOT NULL
+                    );
+                    """
+                )
+
+                try conn.run(
+                    """
+                    INSERT INTO projects (
+                        id, slug, name, summary, icon_name, accent_color_hex,
+                        is_archived, sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?);
+                    """,
+                    bindings: [
+                        .ulid(projectAID),
+                        .text("systems-engineering"),
+                        .text("Systems Engineering"),
+                        .text("Concurrency, WAL storage, and POSIX sandboxing."),
+                        .text("cpu"),
+                        .text("#3B82F6"),
+                        .date(baseDate),
+                        .date(baseDate)
+                    ]
+                )
+                try conn.run(
+                    """
+                    INSERT INTO projects (
+                        id, slug, name, summary, icon_name, accent_color_hex,
+                        is_archived, sort_order, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?);
+                    """,
+                    bindings: [
+                        .ulid(projectBID),
+                        .text("ai-retrieval"),
+                        .text("AI & Local Retrieval"),
+                        .text("Hybrid FTS5 BM25 and SIMD vector search."),
+                        .text("sparkles"),
+                        .text("#10B981"),
+                        .date(baseDate),
+                        .date(baseDate)
+                    ]
+                )
+
+                let insertNB = """
+                INSERT INTO notebooks (
+                    id, project_id, slug, title, vault_rel_path,
+                    default_target_retention, daily_new_card_limit,
+                    strict_grounding_mode, include_user_notes_in_rag,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0.90, 15, 'all_sources', 0, ?, ?);
+                """
+                try conn.run(insertNB, bindings: [
+                    .ulid(notebookAID),
+                    .ulid(projectAID),
+                    .text("swift-concurrency"),
+                    .text("Swift Concurrency"),
+                    .text("notebooks/swift-concurrency"),
+                    .date(baseDate),
+                    .date(baseDate)
+                ])
+                try conn.run(insertNB, bindings: [
+                    .ulid(notebookBID),
+                    .ulid(projectBID),
+                    .text("hybrid-rrf"),
+                    .text("Hybrid RRF Notes"),
+                    .text("notebooks/hybrid-rrf"),
+                    .date(baseDate),
+                    .date(baseDate)
+                ])
+                try conn.run(insertNB, bindings: [
+                    .ulid(unassignedNotebookID),
+                    .null,
+                    .text("standalone-scratchpad"),
+                    .text("Standalone Scratchpad"),
+                    .text("notebooks/standalone-scratchpad"),
+                    .date(baseDate),
+                    .date(baseDate)
+                ])
+                try conn.setUserVersion(2)
+            }
+            #expect(try v2Conn.userVersion() == 2)
+        }
+
+        // 2. Open with SQLiteKnowledgeStore -> automatic v2 -> v3 migration!
+        let migratedStore = try SQLiteKnowledgeStore(databaseURL: dbURL)
+        #expect(try await migratedStore.schemaVersion() == 3)
+
+        let nbA = try #require(try await migratedStore.fetchNotebook(id: notebookAID))
+        #expect(nbA.iconName == "cpu")
+        #expect(nbA.accentColorHex == "#3B82F6")
+        #expect(nbA.summary == "Concurrency, WAL storage, and POSIX sandboxing.")
+
+        let nbB = try #require(try await migratedStore.fetchNotebook(id: notebookBID))
+        #expect(nbB.iconName == "sparkles")
+        #expect(nbB.accentColorHex == "#10B981")
+        #expect(nbB.summary == "Hybrid FTS5 BM25 and SIMD vector search.")
+
+        let nbUnassigned = try #require(try await migratedStore.fetchNotebook(id: unassignedNotebookID))
+        #expect(nbUnassigned.iconName == "folder")
+        #expect(nbUnassigned.accentColorHex == "#3B82F6")
+        #expect(nbUnassigned.summary == "")
+
+        // 3. Verify full CRUD round-trip on newly created & updated v3 Notebook rows
+        var customNB = Notebook(
+            slug: "posix-sandboxing",
+            title: "POSIX Sandboxing",
+            summary: "Process-group teardown and Mode A lockdown.",
+            iconName: "terminal",
+            accentColorHex: "#8B5CF6",
+            vaultRelPath: "notebooks/posix-sandboxing",
+            createdAt: baseDate,
+            updatedAt: baseDate
+        )
+        try await migratedStore.createNotebook(customNB)
+        let fetchedCustom = try #require(try await migratedStore.fetchNotebook(id: customNB.id))
+        #expect(fetchedCustom == customNB)
+        #expect(fetchedCustom.summary == "Process-group teardown and Mode A lockdown.")
+        #expect(fetchedCustom.iconName == "terminal")
+        #expect(fetchedCustom.accentColorHex == "#8B5CF6")
+
+        customNB.summary = "Updated POSIX summary."
+        customNB.iconName = "shield"
+        customNB.accentColorHex = "#F59E0B"
+        customNB.updatedAt = baseDate.addingTimeInterval(120)
+        try await migratedStore.updateNotebook(customNB)
+
+        let listed = try await migratedStore.listNotebooks()
+        let listedCustom = try #require(listed.first(where: { $0.id == customNB.id }))
+        #expect(listedCustom.summary == "Updated POSIX summary.")
+        #expect(listedCustom.iconName == "shield")
+        #expect(listedCustom.accentColorHex == "#F59E0B")
+        await migratedStore.close()
+
+        // 4. Reopen a second time -> strictly idempotent and preserves customized values
+        let reopened = try SQLiteKnowledgeStore(databaseURL: dbURL)
+        #expect(try await reopened.schemaVersion() == 3)
+        let persistedCustom = try #require(try await reopened.fetchNotebook(id: customNB.id))
+        #expect(persistedCustom.iconName == "shield")
+        #expect(persistedCustom.accentColorHex == "#F59E0B")
+        #expect(persistedCustom.summary == "Updated POSIX summary.")
         await reopened.close()
     }
 }

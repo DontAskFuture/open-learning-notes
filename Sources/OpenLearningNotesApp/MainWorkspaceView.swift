@@ -1,5 +1,6 @@
 import CoreEngine
 import CoreModels
+import StorageEngine
 import SwiftUI
 
 struct MainWorkspaceView: View {
@@ -7,7 +8,7 @@ struct MainWorkspaceView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var hoveredProjectID: ULID?
-    @State private var hoveredNotebookID: ULID?
+    @State private var hoveredViewTab: WorkspaceSection?
 
     var body: some View {
         let theme = ThemePalette.resolve(colorScheme)
@@ -38,13 +39,6 @@ struct MainWorkspaceView: View {
             SettingsView(appState: appState)
                 .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
         }
-        .sheet(isPresented: $appState.showNewNotebookSheet) {
-            NewNotebookSheet(
-                appState: appState,
-                initialProjectID: appState.newNotebookPreferredProjectID ?? appState.activeNotebook?.projectID
-            )
-            .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
-        }
         .sheet(isPresented: $appState.showPinSourceSheet) {
             PinSourceSheet(appState: appState)
                 .preferredColorScheme(appState.appearanceMode.preferredColorScheme)
@@ -68,51 +62,179 @@ struct MainWorkspaceView: View {
     private func workspaceShell(theme: ThemePalette) -> some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             sidebarContent(theme: theme)
-                .navigationSplitViewColumnWidth(min: 236, ideal: 250, max: 290)
+                .navigationSplitViewColumnWidth(min: 236, ideal: 248, max: 288)
         } detail: {
             detailContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.canvas)
+                .toolbar {
+                    ToolbarItem(placement: .navigation) {
+                        activeProjectToolbarIdentity(theme: theme)
+                    }
+
+                    ToolbarItem(placement: .principal) {
+                        projectViewsSegmentedBar(theme: theme)
+                    }
+
+                    ToolbarItem(placement: .primaryAction) {
+                        searchToolbarButton(theme: theme)
+                    }
+                }
         }
         .navigationSplitViewStyle(.balanced)
-        .navigationTitle(appState.activeNotebook?.title ?? "Open Learning Notes")
-        .navigationSubtitle(appState.activeProject?.name ?? "")
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    appState.showCommandPalette = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.inkSecondary)
-                        Text("Search")
-                            .font(.system(size: 12))
-                            .foregroundStyle(theme.inkSecondary)
-                        KeycapBadge("⌘K")
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(theme.card)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(theme.border, lineWidth: 0.75)
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Search vault (⌘K)")
+        .navigationTitle("")
+    }
+
+    // MARK: - Top Toolbar (Active Project Identity + Centered 5 Views + Search ⌘K)
+
+    private func activeProjectToolbarIdentity(theme: ThemePalette) -> some View {
+        let project = appState.activeNotebookDTO
+        let tint = Color(hexString: project?.accentColorHex ?? "#3B82F6", fallback: theme.accent)
+        let icon = project?.iconName ?? "folder"
+        let title = project?.title ?? "Open Learning Notes"
+        let summary = project?.summary ?? ""
+
+        return HStack(spacing: 7) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(tint.opacity(theme.isDark ? 0.20 : 0.13))
+                    .frame(width: 22, height: 22)
+                Image(systemName: icon)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(tint)
             }
+
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.inkPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: 265, alignment: .leading)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .help(summary.isEmpty ? title : "\(title) — \(summary)")
+    }
+
+    private func projectViewsSegmentedBar(theme: ThemePalette) -> some View {
+        HStack(spacing: 2) {
+            ForEach(WorkspaceSection.allCases) { section in
+                topViewTabButton(section, theme: theme)
+            }
+        }
+        .padding(2.5)
+        .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(theme.cardMuted)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(theme.border, lineWidth: 0.75)
+        )
+        .fixedSize()
+    }
+
+    private func topViewTabButton(_ section: WorkspaceSection, theme: ThemePalette) -> some View {
+        let isSelected = appState.selectedSection == section
+        let isHovered = hoveredViewTab == section
+        let badge = viewTabBadge(for: section, theme: theme)
+
+        return Button {
+            withAnimation(.easeOut(duration: 0.14)) {
+                appState.selectedSection = section
+            }
+        } label: {
+            HStack(spacing: 5.5) {
+                Image(systemName: section.systemImage)
+                    .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.accent : theme.inkSecondary)
+
+                Text(section.title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                    .lineLimit(1)
+
+                if section == .qa && appState.isStreamingQA {
+                    Circle()
+                        .fill(OLNTheme.masteredEmerald)
+                        .frame(width: 5.5, height: 5.5)
+                } else if let badge {
+                    Text(badge.text)
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .foregroundStyle(badge.ink)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(badge.bg)
+                        )
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .fill(isSelected ? theme.card : (isHovered ? theme.hoverRow : Color.clear))
+                    .shadow(color: isSelected ? theme.cardShadow : Color.clear, radius: 2, y: 1)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                    .strokeBorder(isSelected ? theme.border : Color.clear, lineWidth: 0.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            hoveredViewTab = hovering ? section : (hoveredViewTab == section ? nil : hoveredViewTab)
+        }
+        .help("\(section.title) (⌘\(section.shortcutIndex))")
+    }
+
+    private func viewTabBadge(for section: WorkspaceSection, theme: ThemePalette) -> (text: String, ink: Color, bg: Color)? {
+        switch section {
+        case .sources:
+            let attention = appState.totalSourcesAttentionCount
+            return attention > 0 ? ("\(attention)", theme.indigoInk, theme.indigoBg) : nil
+        case .study:
+            return appState.totalDueCards > 0 ? ("\(appState.totalDueCards)", theme.emeraldInk, theme.emeraldBg) : nil
+        case .qa, .notes, .graph:
+            return nil
         }
     }
 
-    // MARK: - Streamlined 250pt Sidebar
+    private func searchToolbarButton(theme: ThemePalette) -> some View {
+        Button {
+            appState.showCommandPalette = true
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.inkSecondary)
+                Text("Search")
+                    .font(.system(size: 12))
+                    .foregroundStyle(theme.inkSecondary)
+                KeycapBadge("⌘K")
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(theme.border, lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .help("Search vault (⌘K)")
+    }
+
+    // MARK: - Streamlined 248pt Sidebar (Scope & Switching Only)
 
     private func sidebarContent(theme: ThemePalette) -> some View {
         VStack(spacing: 0) {
-            // Minimal Brand Header (No noisy "Local" pill)
+            // Clean Brand Header + New Project (+)
             HStack(spacing: 8) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
@@ -129,6 +251,26 @@ struct MainWorkspaceView: View {
                     .tracking(-0.2)
 
                 Spacer()
+
+                Button {
+                    appState.presentedProjectSheet = .create
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.cardMuted.opacity(0.7))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.border, lineWidth: 0.6)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("New Project (⇧⌘N)")
             }
             .padding(.horizontal, 14)
             .padding(.top, 12)
@@ -138,14 +280,11 @@ struct MainWorkspaceView: View {
                 .overlay(theme.border)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    // 1. Projects & Nested Notebooks
+                VStack(alignment: .leading, spacing: 20) {
+                    // 1. Flat Single-Level Projects List
                     projectsSection(theme: theme)
 
-                    // 2. Five Concise Workspaces
-                    workspacesSection(theme: theme)
-
-                    // 3. Compact Active Sources Toggle Strip
+                    // 2. Selected Project's Sources Toggle Strip
                     sourcesToggleSection(theme: theme)
                 }
                 .padding(.vertical, 12)
@@ -154,13 +293,13 @@ struct MainWorkspaceView: View {
             Divider()
                 .overlay(theme.border)
 
-            // Calm Footer: 3-Icon Theme Switcher + Settings
+            // Calm Footer: Theme Switcher + Git Backup Indicator + Settings
             sidebarFooter(theme: theme)
         }
         .background(theme.sidebar)
     }
 
-    // MARK: - Projects & Nested Notebooks Section
+    // MARK: - Flat Single-Level Projects Section
 
     private func projectsSection(theme: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -170,341 +309,132 @@ struct MainWorkspaceView: View {
                     .foregroundStyle(theme.inkTertiary)
                     .tracking(0.6)
                 Spacer()
-                Menu {
-                    Button {
-                        appState.presentedProjectSheet = .create
-                    } label: {
-                        Label("New Project…", systemImage: "folder.badge.plus")
-                    }
-                    Button {
-                        appState.newNotebookPreferredProjectID = appState.activeNotebook?.projectID
-                        appState.showNewNotebookSheet = true
-                    } label: {
-                        Label("New Notebook…", systemImage: "book.closed")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.inkSecondary)
-                        .frame(width: 20, height: 20)
-                        .contentShape(Rectangle())
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("New Project or Notebook")
+                Text("\(appState.notebooks.count)")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.inkTertiary)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 2)
 
-            ForEach(appState.projects) { project in
-                projectGroup(project, theme: theme)
-            }
-
-            // Show unassigned notebooks cleanly only if any exist
-            if !appState.unassignedNotebooks.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("UNASSIGNED")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(theme.inkTertiary)
-                        .tracking(0.5)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 6)
-
-                    ForEach(appState.unassignedNotebooks) { notebook in
-                        notebookRow(notebook, indented: false, theme: theme)
-                    }
-                }
+            ForEach(appState.notebooks) { project in
+                projectRow(project, theme: theme)
             }
         }
     }
 
-    private func projectGroup(_ project: Project, theme: ThemePalette) -> some View {
-        let isExpanded = appState.expandedProjectIDs.contains(project.id)
-        let nestedNotebooks = appState.notebooks(inProject: project.id)
-        let projectTint = Color(hexString: project.accentColorHex, fallback: theme.accent)
+    private func projectRow(_ project: NotebookDTO, theme: ThemePalette) -> some View {
+        let isSelected = appState.selectedNotebookID == project.id
         let isHovered = hoveredProjectID == project.id
-
-        return VStack(alignment: .leading, spacing: 1) {
-            HStack(spacing: 6) {
-                Button {
-                    withAnimation(.easeOut(duration: 0.16)) {
-                        appState.toggleProjectExpanded(project.id)
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 8.5, weight: .semibold))
-                            .foregroundStyle(theme.inkTertiary)
-                            .frame(width: 10)
-
-                        Image(systemName: project.iconName)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(projectTint)
-                            .frame(width: 16)
-
-                        Text(project.name)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(theme.inkPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-
-                        Spacer(minLength: 4)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if isHovered {
-                    Button {
-                        appState.newNotebookPreferredProjectID = project.id
-                        appState.showNewNotebookSheet = true
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(theme.inkSecondary)
-                            .frame(width: 18, height: 18)
-                    }
-                    .buttonStyle(.plain)
-                    .help("New Notebook in \(project.name)")
-                } else if !nestedNotebooks.isEmpty {
-                    Text("\(nestedNotebooks.count)")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(theme.inkTertiary)
-                }
+        let projectTint = Color(hexString: project.accentColorHex, fallback: theme.accent)
+        let badgeInfo: (count: Int, ink: Color, bg: Color)? = {
+            if project.dueCardCount > 0 {
+                return (project.dueCardCount, theme.emeraldInk, theme.emeraldBg)
+            } else if project.staleSourceCount > 0 {
+                return (project.staleSourceCount, theme.indigoInk, theme.indigoBg)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isHovered ? theme.hoverRow : Color.clear)
-            )
-            .padding(.horizontal, 6)
-            .onHover { hovering in
-                hoveredProjectID = hovering ? project.id : (hoveredProjectID == project.id ? nil : hoveredProjectID)
-            }
-            .contextMenu {
-                Button {
-                    appState.newNotebookPreferredProjectID = project.id
-                    appState.showNewNotebookSheet = true
-                } label: {
-                    Label("New Notebook…", systemImage: "plus")
-                }
-
-                Divider()
-
-                Button {
-                    appState.activeRenameTarget = .project(project)
-                } label: {
-                    Label("Rename Project…", systemImage: "pencil")
-                }
-
-                Button {
-                    appState.presentedProjectSheet = .edit(project)
-                } label: {
-                    Label("Edit Icon & Color…", systemImage: "paintbrush")
-                }
-
-                Divider()
-
-                Button {
-                    Task { await appState.archiveProject(project) }
-                } label: {
-                    Label("Archive Project", systemImage: "archivebox")
-                }
-
-                Button(role: .destructive) {
-                    Task { await appState.deleteProject(project) }
-                } label: {
-                    Label("Delete Project", systemImage: "trash")
-                }
-            }
-
-            if isExpanded {
-                ForEach(nestedNotebooks) { notebook in
-                    notebookRow(notebook, indented: true, theme: theme)
-                }
-            }
-        }
-    }
-
-    private func notebookRow(_ notebook: NotebookDTO, indented: Bool, theme: ThemePalette) -> some View {
-        let isSelected = appState.selectedNotebookID == notebook.id
-        let isHovered = hoveredNotebookID == notebook.id
+            return nil
+        }()
 
         return Button {
-            Task { await appState.selectNotebook(notebook.id) }
+            Task { await appState.selectNotebook(project.id) }
         } label: {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(isSelected ? theme.accent : theme.inkTertiary.opacity(0.45))
-                    .frame(width: 5, height: 5)
+            HStack(spacing: 8) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(projectTint.opacity(isSelected ? (theme.isDark ? 0.24 : 0.16) : (theme.isDark ? 0.14 : 0.10)))
+                        .frame(width: 22, height: 22)
+                    Image(systemName: project.iconName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(projectTint)
+                }
 
-                Text(notebook.title)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkSecondary)
+                Text(project.title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkPrimary.opacity(0.84))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 Spacer(minLength: 4)
 
-                if notebook.dueCardCount > 0 {
-                    Text("\(notebook.dueCardCount)")
-                        .font(.system(size: 10, weight: .medium, design: .rounded))
-                        .foregroundStyle(isSelected ? theme.accent : theme.inkTertiary)
+                if let badge = badgeInfo {
+                    Text("\(badge.count)")
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .foregroundStyle(isSelected ? badge.ink : theme.inkSecondary)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isSelected ? badge.bg : theme.cardMuted)
+                        )
                 }
             }
-            .padding(.leading, indented ? 26 : 12)
-            .padding(.trailing, 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(isSelected ? theme.selectedRow : (isHovered ? theme.hoverRow : Color.clear))
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .padding(.horizontal, 6)
+        .help(project.summary.isEmpty ? project.title : project.summary)
         .onHover { hovering in
-            hoveredNotebookID = hovering ? notebook.id : (hoveredNotebookID == notebook.id ? nil : hoveredNotebookID)
+            hoveredProjectID = hovering ? project.id : (hoveredProjectID == project.id ? nil : hoveredProjectID)
         }
         .contextMenu {
-            if let entity = appState.notebookEntities.first(where: { $0.id == notebook.id }) {
+            if let entity = appState.notebookEntities.first(where: { $0.id == project.id }) {
                 Button {
-                    appState.activeRenameTarget = .notebook(entity)
+                    appState.presentedProjectSheet = .edit(entity)
                 } label: {
-                    Label("Rename Notebook…", systemImage: "pencil")
+                    Label("Edit Project…", systemImage: "paintbrush")
                 }
-            }
 
-            Menu("Move to Project") {
-                ForEach(appState.projects) { project in
-                    Button {
-                        Task { await appState.moveNotebook(notebook.id, toProjectID: project.id) }
-                    } label: {
-                        HStack {
-                            Text(project.name)
-                            if notebook.projectID == project.id {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-                if notebook.projectID != nil {
-                    Divider()
-                    Button("Remove from Project") {
-                        Task { await appState.moveNotebook(notebook.id, toProjectID: nil) }
-                    }
+                Button {
+                    appState.activeRenameTarget = .project(entity)
+                } label: {
+                    Label("Rename…", systemImage: "pencil")
                 }
             }
 
             if appState.notebookEntities.count > 1 {
                 Divider()
                 Button(role: .destructive) {
-                    Task { await appState.deleteNotebook(notebook.id) }
+                    Task { await appState.deleteProject(project.id) }
                 } label: {
-                    Label("Delete Notebook", systemImage: "trash")
+                    Label("Delete Project", systemImage: "trash")
                 }
             }
         }
     }
 
-    // MARK: - 5 Concise Workspaces
-
-    private func workspacesSection(theme: ThemePalette) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text("WORKSPACE")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(theme.inkTertiary)
-                .tracking(0.6)
-                .padding(.horizontal, 14)
-                .padding(.bottom, 2)
-
-            ForEach(WorkspaceSection.allCases) { section in
-                sidebarNavRow(section, theme: theme)
-            }
-        }
-    }
-
-    private func sidebarNavRow(_ section: WorkspaceSection, theme: ThemePalette) -> some View {
-        let isSelected = appState.selectedSection == section
-        let badge = sidebarBadge(for: section, theme: theme)
-
-        return Button {
-            appState.selectedSection = section
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: section.systemImage)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? theme.accent : theme.inkSecondary)
-                    .frame(width: 17)
-
-                Text(section.title)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(isSelected ? theme.inkPrimary : theme.inkPrimary.opacity(0.82))
-                    .lineLimit(1)
-
-                Spacer()
-
-                if let badge {
-                    Text(badge.text)
-                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .padding(.horizontal, 6.5)
-                        .padding(.vertical, 1.5)
-                        .foregroundStyle(badge.ink)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(badge.bg)
-                        )
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6.5)
-            .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(isSelected ? theme.selectedRow : Color.clear)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .padding(.horizontal, 6)
-    }
-
-    private func sidebarBadge(for section: WorkspaceSection, theme: ThemePalette) -> (text: String, ink: Color, bg: Color)? {
-        switch section {
-        case .qa:
-            return appState.isStreamingQA ? ("Live", theme.emeraldInk, theme.emeraldBg) : nil
-        case .sources:
-            let attention = appState.totalSourcesAttentionCount
-            if attention > 0 {
-                return ("\(attention)", theme.indigoInk, theme.indigoBg)
-            }
-            return nil
-        case .notes:
-            return nil
-        case .study:
-            if appState.totalDueCards > 0 {
-                return ("\(appState.totalDueCards)", theme.emeraldInk, theme.emeraldBg)
-            }
-            return nil
-        case .graph:
-            return nil
-        }
-    }
-
-    // MARK: - Compact Sources Toggle Strip
+    // MARK: - Selected Project's Sources Strip
 
     private func sourcesToggleSection(theme: ThemePalette) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("SOURCES")
+            HStack(spacing: 6) {
+                Text("PROJECT SOURCES")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.inkTertiary)
                     .tracking(0.6)
+
                 Spacer()
+
                 Text("\(appState.selectedSourcesCount)/\(appState.sources.count)")
                     .font(.system(size: 10.5, weight: .medium, design: .rounded))
                     .foregroundStyle(theme.inkTertiary)
+
+                Button {
+                    appState.showPinSourceSheet = true
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.inkSecondary)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Pin source to this project (⌥⌘P)")
             }
             .padding(.horizontal, 14)
 
@@ -572,10 +502,10 @@ struct MainWorkspaceView: View {
         .padding(.vertical, 3.5)
     }
 
-    // MARK: - Calm Footer (3-Icon Theme Switcher + Settings)
+    // MARK: - Calm Footer (3-Icon Theme Switcher + Git Backup Dot + Settings)
 
     private func sidebarFooter(theme: ThemePalette) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             // Compact 3-icon Theme Switcher (Auto / Light / Dark)
             HStack(spacing: 2) {
                 ForEach(AppearanceMode.allCases) { mode in
@@ -588,7 +518,7 @@ struct MainWorkspaceView: View {
                         Image(systemName: mode.systemImage)
                             .font(.system(size: 11, weight: isActive ? .semibold : .regular))
                             .foregroundStyle(isActive ? theme.inkPrimary : theme.inkTertiary)
-                            .frame(width: 26, height: 22)
+                            .frame(width: 24, height: 22)
                             .background(
                                 RoundedRectangle(cornerRadius: 5.5, style: .continuous)
                                     .fill(isActive ? theme.card : Color.clear)
@@ -609,35 +539,65 @@ struct MainWorkspaceView: View {
                     .strokeBorder(theme.border, lineWidth: 0.75)
             )
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            // Subtle Git Backup Indicator Dot (opens Settings -> Backup)
+            Button {
+                appState.scrollToGitBackupInSettings = true
+                appState.showSettingsSheet = true
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(gitBackupStatusDotColor)
+                        .frame(width: 6.5, height: 6.5)
+                    if appState.isSyncingGitBackup {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(theme.cardMuted.opacity(0.65))
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(appState.gitBackupMenuBarSummary)
 
             // Settings button with subtle provider status dot
             Button {
+                appState.scrollToGitBackupInSettings = false
                 appState.showSettingsSheet = true
             } label: {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(activeProviderStatusColor)
                         .frame(width: 6.5, height: 6.5)
                     Text("Settings")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.inkSecondary)
                     Image(systemName: "gearshape")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.inkSecondary)
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(theme.cardMuted.opacity(0.6))
+                        .fill(theme.cardMuted.opacity(0.65))
                 )
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("Settings & Providers (⌘,)")
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 10)
     }
 
@@ -648,7 +608,20 @@ struct MainWorkspaceView: View {
         return OLNTheme.unexploredSlate
     }
 
-    // MARK: - Detail Section Router (5 Workspaces)
+    private var gitBackupStatusDotColor: Color {
+        if appState.isSyncingGitBackup || appState.gitBackupStatus.state == .syncing {
+            return OLNTheme.pinnedTierBlue
+        }
+        switch appState.gitBackupStatus.state {
+        case .succeeded: return OLNTheme.masteredEmerald
+        case .idle: return OLNTheme.consolidatingAmber
+        case .failed: return OLNTheme.fragileCoral
+        case .unconfigured: return OLNTheme.unexploredSlate
+        case .syncing: return OLNTheme.pinnedTierBlue
+        }
+    }
+
+    // MARK: - Detail Section Router (5 Views Inside Active Project)
 
     @ViewBuilder
     private var detailContent: some View {
@@ -707,7 +680,7 @@ struct MainWorkspaceView: View {
     }
 }
 
-// MARK: - Project Create / Edit Sheet
+// MARK: - Unified Single-Level Project Create / Edit Sheet
 
 struct ProjectEditorSheet: View {
     @Bindable var appState: AppState
@@ -719,6 +692,7 @@ struct ProjectEditorSheet: View {
     @State private var summary: String = ""
     @State private var iconName: String = "folder"
     @State private var accentColorHex: String = "#3B82F6"
+    @State private var groundingMode: StrictGroundingMode = .allSources
 
     private var isEditing: Bool {
         if case .edit = mode { return true }
@@ -763,7 +737,7 @@ struct ProjectEditorSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Description (optional)")
+                    Text("Summary (optional)")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.inkSecondary)
                     TextField("Short focus or scope note", text: $summary)
@@ -823,6 +797,22 @@ struct ProjectEditorSheet: View {
                         }
                     }
                 }
+
+                if !isEditing {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text("Default Grounding Mode")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(theme.inkSecondary)
+                        Picker("Default Grounding Mode", selection: $groundingMode) {
+                            Text("Pinned only").tag(StrictGroundingMode.pinnedOnly)
+                            Text("All selected").tag(StrictGroundingMode.allSources)
+                            Text("Open knowledge").tag(StrictGroundingMode.augmented)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .controlSize(.small)
+                    }
+                }
             }
 
             HStack {
@@ -836,17 +826,20 @@ struct ProjectEditorSheet: View {
                         switch mode {
                         case .create:
                             await appState.createProject(
-                                name: trimmed,
+                                title: trimmed,
+                                summary: summary,
+                                iconName: iconName,
+                                accentColorHex: accentColorHex,
+                                groundingMode: groundingMode
+                            )
+                        case .edit(let existing):
+                            await appState.updateProjectAppearance(
+                                notebookID: existing.id,
+                                title: trimmed,
                                 summary: summary,
                                 iconName: iconName,
                                 accentColorHex: accentColorHex
                             )
-                        case .edit(var existing):
-                            existing.name = trimmed
-                            existing.summary = summary
-                            existing.iconName = iconName
-                            existing.accentColorHex = accentColorHex
-                            await appState.updateProject(existing)
                         }
                         dismiss()
                     }
@@ -857,146 +850,21 @@ struct ProjectEditorSheet: View {
             }
         }
         .padding(22)
-        .frame(width: 420)
+        .frame(width: 430)
         .background(theme.card)
         .onAppear {
             if case .edit(let project) = mode {
-                name = project.name
+                name = project.title
                 summary = project.summary
                 iconName = project.iconName
                 accentColorHex = project.accentColorHex
+                groundingMode = project.strictGroundingMode
             }
         }
     }
 }
 
-// MARK: - New Notebook Sheet
-
-struct NewNotebookSheet: View {
-    @Bindable var appState: AppState
-    let initialProjectID: ULID?
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
-
-    @State private var title: String = ""
-    @State private var selectedProjectID: ULID?
-    @State private var targetRetention: Double = 0.90
-    @State private var dailyNewLimit: Int = 15
-    @State private var groundingMode: StrictGroundingMode = .allSources
-
-    var body: some View {
-        let theme = ThemePalette.resolve(colorScheme)
-
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("New Notebook")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(theme.inkPrimary)
-                Spacer()
-                Button { dismiss() } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.inkSecondary)
-                }
-                .buttonStyle(.plain)
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Title")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(theme.inkSecondary)
-                    TextField("e.g., Rust Async & Tokio Internals", text: $title)
-                        .textFieldStyle(.roundedBorder)
-                }
-
-                HStack(spacing: 12) {
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Project")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(theme.inkSecondary)
-                        Picker("Project", selection: $selectedProjectID) {
-                            Text("No Project").tag(ULID?.none)
-                            ForEach(appState.projects) { project in
-                                Text(project.name).tag(ULID?.some(project.id))
-                            }
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Answer Scope")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(theme.inkSecondary)
-                        Picker("Scope", selection: $groundingMode) {
-                            Text("Pinned only").tag(StrictGroundingMode.pinnedOnly)
-                            Text("All selected").tag(StrictGroundingMode.allSources)
-                            Text("Open knowledge").tag(StrictGroundingMode.augmented)
-                        }
-                        .labelsHidden()
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                Divider()
-                    .overlay(theme.border)
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("Target Retention")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(theme.inkSecondary)
-                        Spacer()
-                        Text(OLNFormatters.percentage(targetRetention))
-                            .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.inkPrimary)
-                    }
-                    Slider(value: $targetRetention, in: 0.80...0.95, step: 0.01)
-                }
-
-                Stepper(
-                    "Daily new cards: \(dailyNewLimit)",
-                    value: $dailyNewLimit,
-                    in: 1...50
-                )
-                .font(.system(size: 12.5))
-                .foregroundStyle(theme.inkPrimary)
-            }
-
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-                Button("Create Notebook") {
-                    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty else { return }
-                    Task {
-                        await appState.createNotebook(
-                            title: trimmed,
-                            projectID: selectedProjectID,
-                            targetRetention: targetRetention,
-                            dailyNewLimit: dailyNewLimit,
-                            groundingMode: groundingMode
-                        )
-                        dismiss()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .keyboardShortcut(.defaultAction)
-            }
-        }
-        .padding(22)
-        .frame(width: 440)
-        .background(theme.card)
-        .onAppear {
-            selectedProjectID = initialProjectID
-        }
-    }
-}
-
-// MARK: - Lightweight Rename Sheet (Projects, Notebooks, Conversations)
+// MARK: - Lightweight Rename Sheet (Projects & Conversations)
 
 struct RenameEntitySheet: View {
     @Bindable var appState: AppState

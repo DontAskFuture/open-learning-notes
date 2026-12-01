@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let state = appState, let engine = state.engine else { return }
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
+            await engine.stopGitBackupScheduler()
             await engine.shutdown()
             semaphore.signal()
         }
@@ -79,16 +80,10 @@ struct OpenLearningNotesApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
-                Button("New Notebook…") {
-                    appState.newNotebookPreferredProjectID = appState.activeNotebook?.projectID
-                    appState.showNewNotebookSheet = true
-                }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-
                 Button("New Project…") {
                     appState.presentedProjectSheet = .create
                 }
-                .keyboardShortcut("n", modifiers: [.command, .option])
+                .keyboardShortcut("n", modifiers: [.command, .shift])
 
                 Divider()
 
@@ -189,6 +184,7 @@ private struct MenuBarStatusContent: View {
         Text("Due Cards: \(appState.totalDueCards)")
         Text("Upstream Updates: \(appState.totalStaleCount)")
         Text("Sources Inbox: \(appState.pendingTriageCount)")
+        Text(appState.gitBackupMenuBarSummary)
 
         Divider()
 
@@ -199,6 +195,19 @@ private struct MenuBarStatusContent: View {
         Button("Search Vault (⌘K)") {
             openMainWindow()
             appState.showCommandPalette = true
+        }
+
+        if appState.isGitBackupRemoteConfigured {
+            Button(appState.isSyncingGitBackup ? "Syncing Vault…" : "Sync Vault Now") {
+                Task { await appState.runGitBackupNow() }
+            }
+            .disabled(appState.isSyncingGitBackup || appState.engine == nil)
+        } else {
+            Button("Configure Git Backup…") {
+                openMainWindow()
+                appState.scrollToGitBackupInSettings = true
+                appState.showSettingsSheet = true
+            }
         }
 
         Button("Check Sources") {

@@ -216,11 +216,20 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
         }
 
         let now = Date()
+        let resolvedSummary = request.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIcon = request.iconName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedIcon = trimmedIcon.isEmpty ? "folder" : trimmedIcon
+        let trimmedColor = request.accentColorHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedColor = trimmedColor.isEmpty ? "#3B82F6" : trimmedColor
+
         let notebook = Notebook(
             id: .generate(at: now),
             projectID: request.projectID,
             slug: uniqueSlug,
             title: trimmedTitle,
+            summary: resolvedSummary,
+            iconName: resolvedIcon,
+            accentColorHex: resolvedColor,
             vaultRelPath: "notebooks/\(uniqueSlug)",
             defaultTargetRetention: min(max(request.defaultTargetRetention ?? 0.90, 0.70), 0.99),
             dailyNewCardLimit: max(1, request.dailyNewCardLimit ?? 15),
@@ -238,10 +247,47 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
 
     public func updateNotebook(_ notebook: Notebook) async throws -> Notebook {
         var updated = notebook
+        updated.summary = notebook.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedIcon = notebook.iconName.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.iconName = trimmedIcon.isEmpty ? "folder" : trimmedIcon
+        let trimmedColor = notebook.accentColorHex.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.accentColorHex = trimmedColor.isEmpty ? "#3B82F6" : trimmedColor
         updated.updatedAt = Date()
         try await knowledgeStore.updateNotebook(updated)
         _ = try vaultManager.writeNotebookConfig(for: updated)
         return updated
+    }
+
+    /// Updates a single-level Project (`Notebook`)'s display metadata (title, summary, SF Symbol icon,
+    /// and accent hex color) in one atomic call. Any `nil` argument leaves that field unchanged.
+    @discardableResult
+    public func updateProjectAppearance(
+        notebookID: ULID,
+        title: String? = nil,
+        summary: String? = nil,
+        iconName: String? = nil,
+        accentColorHex: String? = nil
+    ) async throws -> Notebook {
+        var notebook = try await requireNotebook(id: notebookID)
+        if let title {
+            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedTitle.isEmpty else {
+                throw DomainError.invalidInput(field: "title", reason: "Project title cannot be empty")
+            }
+            notebook.title = trimmedTitle
+        }
+        if let summary {
+            notebook.summary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let iconName {
+            let trimmedIcon = iconName.trimmingCharacters(in: .whitespacesAndNewlines)
+            notebook.iconName = trimmedIcon.isEmpty ? "folder" : trimmedIcon
+        }
+        if let accentColorHex {
+            let trimmedColor = accentColorHex.trimmingCharacters(in: .whitespacesAndNewlines)
+            notebook.accentColorHex = trimmedColor.isEmpty ? "#3B82F6" : trimmedColor
+        }
+        return try await updateNotebook(notebook)
     }
 
     public func deleteNotebook(id: ULID) async throws {
@@ -577,6 +623,9 @@ public actor OpenLearningCoreEngine: CoreEngineAPIProtocol {
             projectID: notebook.projectID,
             slug: notebook.slug,
             title: notebook.title,
+            summary: notebook.summary,
+            iconName: notebook.iconName,
+            accentColorHex: notebook.accentColorHex,
             defaultTargetRetention: notebook.defaultTargetRetention,
             dailyNewCardLimit: notebook.dailyNewCardLimit,
             strictGroundingMode: notebook.strictGroundingMode,

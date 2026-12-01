@@ -81,7 +81,7 @@ enum StudyHubTab: String, CaseIterable, Identifiable {
 
 enum ProjectSheetMode: Identifiable, Equatable {
     case create
-    case edit(Project)
+    case edit(Notebook)
 
     var id: String {
         switch self {
@@ -92,14 +92,12 @@ enum ProjectSheetMode: Identifiable, Equatable {
 }
 
 enum RenameTarget: Identifiable, Equatable {
-    case project(Project)
-    case notebook(Notebook)
+    case project(Notebook)
     case conversation(Conversation)
 
     var id: String {
         switch self {
         case .project(let p): return "project-\(p.id.canonicalString)"
-        case .notebook(let n): return "notebook-\(n.id.canonicalString)"
         case .conversation(let c): return "conv-\(c.id.canonicalString)"
         }
     }
@@ -107,15 +105,13 @@ enum RenameTarget: Identifiable, Equatable {
     var sheetTitle: String {
         switch self {
         case .project: return "Rename Project"
-        case .notebook: return "Rename Notebook"
         case .conversation: return "Rename Conversation"
         }
     }
 
     var initialName: String {
         switch self {
-        case .project(let p): return p.name
-        case .notebook(let n): return n.title
+        case .project(let p): return p.title
         case .conversation(let c): return c.title
         }
     }
@@ -162,12 +158,21 @@ final class AppState {
     var selectedStudyTab: StudyHubTab = .dailyReview
     var showCommandPalette: Bool = false
     var showSettingsSheet: Bool = false
-    var showNewNotebookSheet: Bool = false
-    var newNotebookPreferredProjectID: ULID?
+    var scrollToGitBackupInSettings: Bool = false
     var showPinSourceSheet: Bool = false
     var presentedProjectSheet: ProjectSheetMode?
     var activeRenameTarget: RenameTarget?
     var presentedCitationSheet: IdentifiableCitation?
+
+    // MARK: Private Git Auto-Sync
+
+    var gitBackupConfig: GitBackupConfig = GitBackupConfig()
+    var gitBackupStatus: GitBackupStatus = GitBackupStatus()
+    var isSyncingGitBackup: Bool = false
+    var isTestingGitRemote: Bool = false
+    var isCreatingGitBackupRepo: Bool = false
+    var gitBackupTestMessage: String?
+    var gitBackupTestSucceeded: Bool?
 
     // MARK: Toast Feedback
 
@@ -175,10 +180,8 @@ final class AppState {
     var toastStyle: ToastBanner.Style = .info
     private var toastDismissTask: Task<Void, Never>?
 
-    // MARK: Projects, Notebooks & Corpus
+    // MARK: Projects (Single-Level) & Corpus
 
-    var projects: [Project] = []
-    var expandedProjectIDs: Set<ULID> = []
     var notebooks: [NotebookDTO] = []
     var notebookEntities: [Notebook] = []
     var selectedNotebookID: ULID?
@@ -292,11 +295,6 @@ final class AppState {
         return notebooks.first(where: { $0.id == id })
     }
 
-    var activeProject: Project? {
-        guard let projectID = activeNotebook?.projectID else { return nil }
-        return projects.first(where: { $0.id == projectID })
-    }
-
     var activeConversation: Conversation? {
         guard let id = selectedConversationID else { return nil }
         return conversations.first(where: { $0.id == id })
@@ -310,12 +308,44 @@ final class AppState {
         conversations.filter { !$0.isPinned }
     }
 
-    var unassignedNotebooks: [NotebookDTO] {
-        notebooks.filter { $0.projectID == nil }
+    var isGitBackupRemoteConfigured: Bool {
+        !gitBackupConfig.remoteURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    func notebooks(inProject projectID: ULID) -> [NotebookDTO] {
-        notebooks.filter { $0.projectID == projectID }
+    var gitBackupStatusLabel: String {
+        if isSyncingGitBackup || gitBackupStatus.state == .syncing {
+            return "Syncing…"
+        }
+        switch gitBackupStatus.state {
+        case .succeeded: return "Synced"
+        case .idle: return "Idle"
+        case .failed: return "Failed"
+        case .unconfigured: return "Not configured"
+        case .syncing: return "Syncing…"
+        }
+    }
+
+    var gitBackupMenuBarSummary: String {
+        if isSyncingGitBackup || gitBackupStatus.state == .syncing {
+            return "Git Backup: Syncing…"
+        }
+        switch gitBackupStatus.state {
+        case .succeeded:
+            if let syncedAt = gitBackupStatus.lastSyncedAt {
+                return "Git Backup: Synced \(OLNFormatters.relativeDate(syncedAt))"
+            }
+            return "Git Backup: Synced"
+        case .idle:
+            return gitBackupConfig.isEnabled
+                ? "Git Backup: Ready (\(gitBackupConfig.cadence.displayName))"
+                : "Git Backup: Idle"
+        case .failed:
+            return "Git Backup: Failed"
+        case .unconfigured:
+            return "Git Backup: Not configured"
+        case .syncing:
+            return "Git Backup: Syncing…"
+        }
     }
 
     var totalDueCards: Int {
@@ -539,6 +569,12 @@ final class AppState {
             self.providerSelection = await opened.currentProviderSelection()
 
             try await reloadNotebooksAndWorkspace(preferredNotebookID: nil)
+
+            // Load Private Git Auto-Sync configuration, start scheduler if enabled, and hydrate status
+            self.gitBackupConfig = await opened.loadGitBackupConfig()
+            await opened.startGitBackupSchedulerIfEnabled()
+            self.gitBackupStatus = await opened.fetchGitBackupStatus()
+
             isDeepIdle = false
             isBooting = false
 
@@ -616,6 +652,7 @@ final class AppState {
         activeQATask?.cancel()
         activeCrawlTask?.cancel()
         if let engine {
+            await engine.stopGitBackupScheduler()
             await engine.shutdown()
         }
     }
@@ -638,108 +675,99 @@ final class AppState {
         toastMessage = nil
     }
 
-    // MARK: Projects CRUD
+    // MARK: Projects CRUD (Single-Level Projects backed by Notebook)
 
-    func toggleProjectExpanded(_ projectID: ULID) {
-        if expandedProjectIDs.contains(projectID) {
-            expandedProjectIDs.remove(projectID)
-        } else {
-            expandedProjectIDs.insert(projectID)
-        }
-    }
-
-    func createProject(name: String, summary: String, iconName: String, accentColorHex: String) async {
+    func createProject(
+        title: String,
+        summary: String,
+        iconName: String,
+        accentColorHex: String,
+        groundingMode: StrictGroundingMode = .allSources,
+        targetRetention: Double = 0.90,
+        dailyNewLimit: Int = 15
+    ) async {
         guard let engine else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            let created = try await engine.createProject(
-                name: name,
-                summary: summary,
-                iconName: iconName,
-                accentColorHex: accentColorHex
+            let created = try await engine.createNotebook(
+                CreateNotebookRequestDTO(
+                    title: trimmed,
+                    summary: summary,
+                    iconName: iconName,
+                    accentColorHex: accentColorHex,
+                    defaultTargetRetention: targetRetention,
+                    dailyNewCardLimit: dailyNewLimit,
+                    strictGroundingMode: groundingMode
+                )
             )
-            projects = try await engine.listProjects(includeArchived: false)
-            expandedProjectIDs.insert(created.id)
-            showToast("Created project \"\(created.name)\"", style: .success)
+            isDraftingNewChat = false
+            selectedConversationID = nil
+            qaTurns = []
+            try await reloadNotebooksAndWorkspace(preferredNotebookID: created.id)
+            showToast("Created project \"\(created.title)\"", style: .success)
         } catch {
             showToast("Could not create project: \(error.localizedDescription)", style: .error)
         }
     }
 
-    func updateProject(_ project: Project) async {
+    func updateProjectAppearance(
+        notebookID: ULID,
+        title: String,
+        summary: String,
+        iconName: String,
+        accentColorHex: String
+    ) async {
         guard let engine else { return }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
         do {
-            let saved = try await engine.updateProject(project)
-            projects = try await engine.listProjects(includeArchived: false)
-            showToast("Updated project \"\(saved.name)\"", style: .success)
+            let saved = try await engine.updateProjectAppearance(
+                notebookID: notebookID,
+                title: trimmed,
+                summary: summary,
+                iconName: iconName,
+                accentColorHex: accentColorHex
+            )
+            notebooks = try await engine.listNotebooks()
+            notebookEntities = try await engine.listNotebookEntities()
+            showToast("Updated project \"\(saved.title)\"", style: .success)
         } catch {
             showToast("Could not update project: \(error.localizedDescription)", style: .error)
         }
     }
 
-    func archiveProject(_ project: Project) async {
-        var archived = project
-        archived.isArchived = true
-        await updateProject(archived)
-    }
-
-    func deleteProject(_ project: Project) async {
-        guard let engine else { return }
-        do {
-            try await engine.deleteProject(id: project.id)
-            expandedProjectIDs.remove(project.id)
-            try await reloadNotebooksAndWorkspace(preferredNotebookID: selectedNotebookID)
-            showToast("Deleted project \"\(project.name)\" (notebooks preserved)", style: .info)
-        } catch {
-            showToast("Could not delete project: \(error.localizedDescription)", style: .error)
-        }
-    }
-
-    func moveNotebook(_ notebookID: ULID, toProjectID projectID: ULID?) async {
-        guard let engine else { return }
-        do {
-            let moved = try await engine.moveNotebook(notebookID: notebookID, toProjectID: projectID)
-            if let projectID {
-                expandedProjectIDs.insert(projectID)
-            }
-            notebooks = try await engine.listNotebooks()
-            notebookEntities = try await engine.listNotebookEntities()
-            let destName = projectID.flatMap { id in projects.first(where: { $0.id == id })?.name } ?? "Unassigned"
-            showToast("Moved \"\(moved.title)\" to \(destName)", style: .success)
-        } catch {
-            showToast("Could not move notebook: \(error.localizedDescription)", style: .error)
-        }
-    }
-
-    func renameNotebook(_ notebook: Notebook, to newTitle: String) async {
+    func renameProject(_ project: Notebook, to newTitle: String) async {
         guard let engine else { return }
         let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         do {
-            var updated = notebook
-            updated.title = trimmed
-            _ = try await engine.updateNotebook(updated)
+            _ = try await engine.updateProjectAppearance(
+                notebookID: project.id,
+                title: trimmed
+            )
             notebooks = try await engine.listNotebooks()
             notebookEntities = try await engine.listNotebookEntities()
-            showToast("Renamed notebook to \"\(trimmed)\"", style: .success)
+            showToast("Renamed project to \"\(trimmed)\"", style: .success)
         } catch {
-            showToast("Could not rename notebook: \(error.localizedDescription)", style: .error)
+            showToast("Could not rename project: \(error.localizedDescription)", style: .error)
         }
     }
 
-    func deleteNotebook(_ notebookID: ULID) async {
+    func deleteProject(_ notebookID: ULID) async {
         guard let engine else { return }
         guard notebookEntities.count > 1 else {
-            showToast("At least one notebook must remain in the vault.", style: .warning)
+            showToast("At least one project must remain in the vault.", style: .warning)
             return
         }
         do {
-            let name = notebookEntities.first(where: { $0.id == notebookID })?.title ?? "Notebook"
+            let name = notebookEntities.first(where: { $0.id == notebookID })?.title ?? "Project"
             try await engine.deleteNotebook(id: notebookID)
             let fallback = notebookEntities.first(where: { $0.id != notebookID })?.id
             try await reloadNotebooksAndWorkspace(preferredNotebookID: selectedNotebookID == notebookID ? fallback : selectedNotebookID)
-            showToast("Deleted \"\(name)\"", style: .info)
+            showToast("Deleted project \"\(name)\"", style: .info)
         } catch {
-            showToast("Could not delete notebook: \(error.localizedDescription)", style: .error)
+            showToast("Could not delete project: \(error.localizedDescription)", style: .error)
         }
     }
 
@@ -747,11 +775,8 @@ final class AppState {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         switch target {
-        case .project(var project):
-            project.name = trimmed
-            await updateProject(project)
-        case .notebook(let notebook):
-            await renameNotebook(notebook, to: trimmed)
+        case .project(let project):
+            await renameProject(project, to: trimmed)
         case .conversation(let conversation):
             await renameConversation(conversation.id, to: trimmed)
         }
@@ -901,14 +926,9 @@ final class AppState {
 
     func reloadNotebooksAndWorkspace(preferredNotebookID: ULID?) async throws {
         guard let engine else { return }
-        let loadedProjects = try await engine.listProjects(includeArchived: false)
         let dtos = try await engine.listNotebooks()
         let entities = try await engine.listNotebookEntities()
 
-        self.projects = loadedProjects
-        if expandedProjectIDs.isEmpty {
-            expandedProjectIDs = Set(loadedProjects.map(\.id))
-        }
         self.notebooks = dtos
         self.notebookEntities = entities
 
@@ -925,9 +945,6 @@ final class AppState {
         if let notebook = entities.first(where: { $0.id == resolvedID }) {
             self.qaGroundingMode = notebook.strictGroundingMode
             self.qaIncludeNotes = notebook.includeUserNotesInRAG
-            if let pid = notebook.projectID {
-                expandedProjectIDs.insert(pid)
-            }
         }
 
         await reloadActiveNotebookData()
@@ -957,9 +974,6 @@ final class AppState {
         if let nb = notebookEntities.first(where: { $0.id == notebookID }) {
             qaGroundingMode = nb.strictGroundingMode
             qaIncludeNotes = nb.includeUserNotesInRAG
-            if let pid = nb.projectID {
-                expandedProjectIDs.insert(pid)
-            }
         }
         await reloadActiveNotebookData()
     }
@@ -968,7 +982,6 @@ final class AppState {
         guard let engine, let notebookID = selectedNotebookID else { return }
 
         do {
-            async let projectsTask = engine.listProjects(includeArchived: false)
             async let nbDTOsTask = engine.listNotebooks()
             async let nbEntitiesTask = engine.listNotebookEntities()
             async let conversationsTask = engine.listConversations(notebookID: notebookID)
@@ -985,7 +998,6 @@ final class AppState {
             async let staleCardsTask = engine.listStaleArtifacts(notebookID: notebookID)
             async let staleNotesTask = engine.listStaleNotes(notebookID: notebookID)
 
-            self.projects = try await projectsTask
             self.notebooks = try await nbDTOsTask
             self.notebookEntities = try await nbEntitiesTask
             self.conversations = try await conversationsTask
@@ -1002,7 +1014,7 @@ final class AppState {
             self.staleArtifacts = try await staleCardsTask
             self.staleNotes = try await staleNotesTask
 
-            // Hydrate persisted conversation on boot / notebook switch unless user is drafting a brand new chat
+            // Hydrate persisted conversation on boot / project switch unless user is drafting a brand new chat
             if !isStreamingQA && !isDraftingNewChat {
                 if let currentConvID = selectedConversationID,
                    conversations.contains(where: { $0.id == currentConvID }) {
@@ -1046,42 +1058,11 @@ final class AppState {
 
             await reloadGraphLayout()
         } catch {
-            showToast("Failed to refresh notebook: \(error.localizedDescription)", style: .error)
+            showToast("Failed to refresh project: \(error.localizedDescription)", style: .error)
         }
     }
 
-    // MARK: Notebook Creation & Settings Updates
-
-    func createNotebook(
-        title: String,
-        projectID: ULID?,
-        targetRetention: Double,
-        dailyNewLimit: Int,
-        groundingMode: StrictGroundingMode
-    ) async {
-        guard let engine else { return }
-        do {
-            let created = try await engine.createNotebook(
-                CreateNotebookRequestDTO(
-                    title: title,
-                    projectID: projectID,
-                    defaultTargetRetention: targetRetention,
-                    dailyNewCardLimit: dailyNewLimit,
-                    strictGroundingMode: groundingMode
-                )
-            )
-            if let projectID {
-                expandedProjectIDs.insert(projectID)
-            }
-            isDraftingNewChat = false
-            selectedConversationID = nil
-            qaTurns = []
-            try await reloadNotebooksAndWorkspace(preferredNotebookID: created.id)
-            showToast("Created notebook \"\(created.title)\"", style: .success)
-        } catch {
-            showToast("Could not create notebook: \(error.localizedDescription)", style: .error)
-        }
-    }
+    // MARK: Project Settings Updates
 
     func updateActiveNotebookSettings(
         groundingMode: StrictGroundingMode? = nil,
@@ -1268,7 +1249,7 @@ final class AppState {
     func pingAllSources() async {
         guard let engine else { return }
         guard !sources.isEmpty else {
-            showToast("No sources in this notebook to check.", style: .info)
+            showToast("No sources in this project to check.", style: .info)
             return
         }
         isPingingSources = true
@@ -2337,8 +2318,123 @@ final class AppState {
         }
     }
 
+    // MARK: Private Git Auto-Sync
+
+    func refreshGitBackupStatus() async {
+        guard let engine else { return }
+        gitBackupConfig = await engine.loadGitBackupConfig()
+        gitBackupStatus = await engine.fetchGitBackupStatus()
+    }
+
+    func saveGitBackupConfig(_ config: GitBackupConfig, showConfirmationToast: Bool = false) async {
+        guard let engine else { return }
+        var normalized = config
+        normalized.remoteURL = config.remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBranch = config.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalized.branch = trimmedBranch.isEmpty ? "main" : trimmedBranch
+
+        let remoteChanged = normalized.remoteURL != gitBackupConfig.remoteURL || normalized.branch != gitBackupConfig.branch
+        if remoteChanged {
+            gitBackupTestMessage = nil
+            gitBackupTestSucceeded = nil
+        }
+
+        do {
+            let updatedStatus = try await engine.updateGitBackupConfig(normalized)
+            gitBackupConfig = await engine.loadGitBackupConfig()
+            gitBackupStatus = updatedStatus
+            if showConfirmationToast {
+                showToast("Saved Git backup settings.", style: .success)
+            }
+        } catch {
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            showToast("Could not save Git backup config: \(error.localizedDescription)", style: .error)
+        }
+    }
+
+    func runGitBackupNow() async {
+        guard let engine, !isSyncingGitBackup else { return }
+        isSyncingGitBackup = true
+        defer { isSyncingGitBackup = false }
+
+        do {
+            let result = try await engine.runGitBackupNow()
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            let style: ToastBanner.Style = result.didPush ? .success : .info
+            showToast(result.summary, style: style)
+        } catch {
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            showToast("Git backup failed: \(error.localizedDescription)", style: .error, durationSeconds: 5.0)
+        }
+    }
+
+    func testGitBackupRemote(savingDraft draftConfig: GitBackupConfig? = nil) async {
+        guard let engine, !isTestingGitRemote else { return }
+        isTestingGitRemote = true
+        gitBackupTestMessage = nil
+        gitBackupTestSucceeded = nil
+        defer { isTestingGitRemote = false }
+
+        do {
+            if let draftConfig {
+                var normalized = draftConfig
+                normalized.remoteURL = draftConfig.remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                let trimmedBranch = draftConfig.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+                normalized.branch = trimmedBranch.isEmpty ? "main" : trimmedBranch
+                _ = try await engine.updateGitBackupConfig(normalized)
+                gitBackupConfig = await engine.loadGitBackupConfig()
+            }
+            let message = try await engine.testGitBackupRemote()
+            gitBackupTestMessage = message
+            gitBackupTestSucceeded = true
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            showToast(message, style: .success)
+        } catch {
+            gitBackupTestMessage = error.localizedDescription
+            gitBackupTestSucceeded = false
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            showToast("Remote test failed: \(error.localizedDescription)", style: .error, durationSeconds: 5.0)
+        }
+    }
+
+    func createPrivateGitHubBackupRepo(name: String) async -> Bool {
+        guard let engine, !isCreatingGitBackupRepo else { return false }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else {
+            showToast("Enter a repository name first.", style: .warning)
+            return false
+        }
+
+        isCreatingGitBackupRepo = true
+        gitBackupTestMessage = nil
+        gitBackupTestSucceeded = nil
+        defer { isCreatingGitBackupRepo = false }
+
+        do {
+            let created = try await engine.createPrivateGitHubBackupRepo(name: trimmedName)
+            var updated = await engine.loadGitBackupConfig()
+            updated.remoteURL = created.remoteURL
+            updated.lastKnownRepoWebURL = created.webURL
+            updated.isEnabled = true
+            let status = try await engine.updateGitBackupConfig(updated)
+            gitBackupConfig = await engine.loadGitBackupConfig()
+            gitBackupStatus = status
+            gitBackupTestMessage = "Connected to private repo \(trimmedName)"
+            gitBackupTestSucceeded = true
+            showToast("Created private GitHub repo \"\(trimmedName)\" and enabled auto-sync.", style: .success, durationSeconds: 4.5)
+            return true
+        } catch {
+            gitBackupTestMessage = error.localizedDescription
+            gitBackupTestSucceeded = false
+            gitBackupStatus = await engine.fetchGitBackupStatus()
+            showToast("Could not create repo: \(error.localizedDescription)", style: .error, durationSeconds: 5.0)
+            return false
+        }
+    }
+
     func enterDeepIdleMode(hideWindows: Bool = true) async {
         guard let engine else { return }
+        await engine.stopGitBackupScheduler()
         let report = await engine.enterDeepIdleWithReport()
         lastDeepIdleReport = report
         isDeepIdle = true
@@ -2359,6 +2455,11 @@ final class AppState {
         applyAppKitAppearance()
         if let mainWindow = NSApp.windows.first(where: { $0.canBecomeMain }) {
             mainWindow.makeKeyAndOrderFront(nil)
+        }
+        Task { @MainActor [weak self] in
+            guard let self, let engine = self.engine else { return }
+            await engine.startGitBackupSchedulerIfEnabled()
+            self.gitBackupStatus = await engine.fetchGitBackupStatus()
         }
     }
 }

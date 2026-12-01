@@ -12,7 +12,7 @@ import Foundation
 ///   `SourceAnchor` has `anchorStatus` in `[.stalePendingReview, .sourceRemoved]`.
 /// - Supports idempotent append-only JSONL backups via `VaultBackupExporter`.
 public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
-    public static let currentSchemaVersion: Int = 2
+    public static let currentSchemaVersion: Int = 3
 
     public let databasePath: String
     private let connection: SQLiteConnection
@@ -189,17 +189,20 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
     public func createNotebook(_ notebook: Notebook) async throws {
         let sql = """
         INSERT INTO notebooks (
-            id, project_id, slug, title, vault_rel_path,
-            default_target_retention, daily_new_card_limit,
+            id, project_id, slug, title, summary, icon_name, accent_color_hex,
+            vault_rel_path, default_target_retention, daily_new_card_limit,
             strict_grounding_mode, include_user_notes_in_rag,
             created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         try connection.run(sql, bindings: [
             .ulid(notebook.id),
             .ulid(notebook.projectID),
             .text(notebook.slug),
             .text(notebook.title),
+            .text(notebook.summary),
+            .text(notebook.iconName),
+            .text(notebook.accentColorHex),
             .text(notebook.vaultRelPath),
             .real(notebook.defaultTargetRetention),
             .int(notebook.dailyNewCardLimit),
@@ -252,6 +255,9 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
             project_id = ?,
             slug = ?,
             title = ?,
+            summary = ?,
+            icon_name = ?,
+            accent_color_hex = ?,
             vault_rel_path = ?,
             default_target_retention = ?,
             daily_new_card_limit = ?,
@@ -264,6 +270,9 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
             .ulid(notebook.projectID),
             .text(notebook.slug),
             .text(notebook.title),
+            .text(notebook.summary),
+            .text(notebook.iconName),
+            .text(notebook.accentColorHex),
             .text(notebook.vaultRelPath),
             .real(notebook.defaultTargetRetention),
             .int(notebook.dailyNewCardLimit),
@@ -1768,6 +1777,9 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
             projectID: try row.optionalULID("project_id"),
             slug: try row.string("slug"),
             title: try row.string("title"),
+            summary: try row.string("summary"),
+            iconName: try row.string("icon_name"),
+            accentColorHex: try row.string("accent_color_hex"),
             vaultRelPath: try row.string("vault_rel_path"),
             defaultTargetRetention: try row.double("default_target_retention"),
             dailyNewCardLimit: try row.int("daily_new_card_limit"),
@@ -2174,10 +2186,67 @@ public actor SQLiteKnowledgeStore: KnowledgeStoreProtocol {
                     )
                     try conn.setUserVersion(2)
                 }
+                version = 2
             } catch let storageError as StorageError {
                 throw StorageError.migrationFailed(
                     version: 2,
                     message: storageError.errorDescription ?? "Unknown schema v2 error"
+                )
+            }
+        }
+        if version < 3 {
+            do {
+                try connection.inTransaction { conn in
+                    let notebookColumns = try conn.query("PRAGMA table_info(notebooks);")
+                    let existingColumnNames = Set(try notebookColumns.map { try $0.string("name") })
+                    if !existingColumnNames.contains("summary") {
+                        try conn.execute(
+                            "ALTER TABLE notebooks ADD COLUMN summary TEXT NOT NULL DEFAULT '';"
+                        )
+                    }
+                    if !existingColumnNames.contains("icon_name") {
+                        try conn.execute(
+                            "ALTER TABLE notebooks ADD COLUMN icon_name TEXT NOT NULL DEFAULT 'folder';"
+                        )
+                    }
+                    if !existingColumnNames.contains("accent_color_hex") {
+                        try conn.execute(
+                            "ALTER TABLE notebooks ADD COLUMN accent_color_hex TEXT NOT NULL DEFAULT '#3B82F6';"
+                        )
+                    }
+
+                    // Inherit visual Project metadata (icon_name, accent_color_hex, summary) from legacy
+                    // `projects` rows for existing notebooks that still have default icon_name = 'folder'.
+                    try conn.execute(
+                        """
+                        UPDATE notebooks
+                        SET
+                            icon_name = COALESCE(
+                                (SELECT p.icon_name FROM projects p WHERE p.id = notebooks.project_id),
+                                icon_name
+                            ),
+                            accent_color_hex = COALESCE(
+                                (SELECT p.accent_color_hex FROM projects p WHERE p.id = notebooks.project_id),
+                                accent_color_hex
+                            ),
+                            summary = CASE
+                                WHEN summary = '' THEN COALESCE(
+                                    (SELECT p.summary FROM projects p WHERE p.id = notebooks.project_id),
+                                    summary
+                                )
+                                ELSE summary
+                            END
+                        WHERE project_id IS NOT NULL
+                          AND icon_name = 'folder'
+                          AND EXISTS (SELECT 1 FROM projects p WHERE p.id = notebooks.project_id);
+                        """
+                    )
+                    try conn.setUserVersion(3)
+                }
+            } catch let storageError as StorageError {
+                throw StorageError.migrationFailed(
+                    version: 3,
+                    message: storageError.errorDescription ?? "Unknown schema v3 error"
                 )
             }
         }

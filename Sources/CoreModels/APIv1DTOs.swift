@@ -103,6 +103,9 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
     public let projectID: ULID?
     public let slug: String
     public let title: String
+    public let summary: String
+    public let iconName: String
+    public let accentColorHex: String
     public let defaultTargetRetention: Double
     public let dailyNewCardLimit: Int
     public let strictGroundingMode: StrictGroundingMode
@@ -118,6 +121,9 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
         projectID: ULID? = nil,
         slug: String,
         title: String,
+        summary: String = "",
+        iconName: String = "folder",
+        accentColorHex: String = "#3B82F6",
         defaultTargetRetention: Double,
         dailyNewCardLimit: Int,
         strictGroundingMode: StrictGroundingMode,
@@ -132,6 +138,9 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
         self.projectID = projectID
         self.slug = slug
         self.title = title
+        self.summary = summary
+        self.iconName = iconName
+        self.accentColorHex = accentColorHex
         self.defaultTargetRetention = defaultTargetRetention
         self.dailyNewCardLimit = dailyNewCardLimit
         self.strictGroundingMode = strictGroundingMode
@@ -142,12 +151,54 @@ public struct NotebookDTO: Identifiable, Codable, Sendable, Hashable {
         self.staleSourceCount = staleSourceCount
         self.updatedAt = updatedAt
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case projectID
+        case slug
+        case title
+        case summary
+        case iconName
+        case accentColorHex
+        case defaultTargetRetention
+        case dailyNewCardLimit
+        case strictGroundingMode
+        case includeUserNotesInRAG
+        case sourceCount
+        case noteCount
+        case dueCardCount
+        case staleSourceCount
+        case updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(ULID.self, forKey: .id)
+        self.projectID = try container.decodeIfPresent(ULID.self, forKey: .projectID)
+        self.slug = try container.decode(String.self, forKey: .slug)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.iconName = try container.decodeIfPresent(String.self, forKey: .iconName) ?? "folder"
+        self.accentColorHex = try container.decodeIfPresent(String.self, forKey: .accentColorHex) ?? "#3B82F6"
+        self.defaultTargetRetention = try container.decode(Double.self, forKey: .defaultTargetRetention)
+        self.dailyNewCardLimit = try container.decode(Int.self, forKey: .dailyNewCardLimit)
+        self.strictGroundingMode = try container.decode(StrictGroundingMode.self, forKey: .strictGroundingMode)
+        self.includeUserNotesInRAG = try container.decode(Bool.self, forKey: .includeUserNotesInRAG)
+        self.sourceCount = try container.decode(Int.self, forKey: .sourceCount)
+        self.noteCount = try container.decode(Int.self, forKey: .noteCount)
+        self.dueCardCount = try container.decode(Int.self, forKey: .dueCardCount)
+        self.staleSourceCount = try container.decode(Int.self, forKey: .staleSourceCount)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
 }
 
 public struct CreateNotebookRequestDTO: Codable, Sendable, Hashable {
     public let title: String
     public let slug: String?
     public let projectID: ULID?
+    public let summary: String
+    public let iconName: String
+    public let accentColorHex: String
     public let defaultTargetRetention: Double?
     public let dailyNewCardLimit: Int?
     public let strictGroundingMode: StrictGroundingMode?
@@ -156,6 +207,9 @@ public struct CreateNotebookRequestDTO: Codable, Sendable, Hashable {
         title: String,
         slug: String? = nil,
         projectID: ULID? = nil,
+        summary: String = "",
+        iconName: String = "folder",
+        accentColorHex: String = "#3B82F6",
         defaultTargetRetention: Double? = nil,
         dailyNewCardLimit: Int? = nil,
         strictGroundingMode: StrictGroundingMode? = nil
@@ -163,9 +217,37 @@ public struct CreateNotebookRequestDTO: Codable, Sendable, Hashable {
         self.title = title
         self.slug = slug
         self.projectID = projectID
+        self.summary = summary
+        self.iconName = iconName
+        self.accentColorHex = accentColorHex
         self.defaultTargetRetention = defaultTargetRetention
         self.dailyNewCardLimit = dailyNewCardLimit
         self.strictGroundingMode = strictGroundingMode
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case slug
+        case projectID
+        case summary
+        case iconName
+        case accentColorHex
+        case defaultTargetRetention
+        case dailyNewCardLimit
+        case strictGroundingMode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.slug = try container.decodeIfPresent(String.self, forKey: .slug)
+        self.projectID = try container.decodeIfPresent(ULID.self, forKey: .projectID)
+        self.summary = try container.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        self.iconName = try container.decodeIfPresent(String.self, forKey: .iconName) ?? "folder"
+        self.accentColorHex = try container.decodeIfPresent(String.self, forKey: .accentColorHex) ?? "#3B82F6"
+        self.defaultTargetRetention = try container.decodeIfPresent(Double.self, forKey: .defaultTargetRetention)
+        self.dailyNewCardLimit = try container.decodeIfPresent(Int.self, forKey: .dailyNewCardLimit)
+        self.strictGroundingMode = try container.decodeIfPresent(StrictGroundingMode.self, forKey: .strictGroundingMode)
     }
 }
 

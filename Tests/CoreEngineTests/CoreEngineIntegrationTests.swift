@@ -51,10 +51,23 @@ struct CoreEngineIntegrationTests {
         #expect(notebooks.count == 3)
         let starterDTO = try #require(notebooks.first(where: { $0.id == seeded.id }))
         #expect(starterDTO.projectID == systemsProject.id)
+        #expect(starterDTO.iconName == "cpu")
+        #expect(starterDTO.accentColorHex == "#3B82F6")
+        #expect(starterDTO.summary == "Actor isolation, structured concurrency, SQLite WAL & FTS5 internals.")
         #expect(starterDTO.sourceCount == 2)
         #expect(starterDTO.noteCount == 2)
         #expect(starterDTO.dueCardCount == 3)
         #expect(starterDTO.staleSourceCount == 1)
+
+        let posixDTO = try #require(notebooks.first(where: { $0.title == DemoVaultSeeder.posixNotebookTitle }))
+        #expect(posixDTO.iconName == "terminal")
+        #expect(posixDTO.accentColorHex == "#8B5CF6")
+        #expect(posixDTO.summary == "Process-group teardown, Mode A isolation, and CLI sandboxing.")
+
+        let hybridDTO = try #require(notebooks.first(where: { $0.title == DemoVaultSeeder.hybridRetrievalNotebookTitle }))
+        #expect(hybridDTO.iconName == "sparkles")
+        #expect(hybridDTO.accentColorHex == "#10B981")
+        #expect(hybridDTO.summary == "Local BM25 + SIMD embeddings and Reciprocal Rank Fusion.")
 
         // Verify Notebook 1 has 2 rich persisted Conversations (pinned first, with real verified [C#] citations!)
         let starterConversations = try await engine.listConversations(notebookID: seeded.id)
@@ -1319,5 +1332,91 @@ struct CoreEngineIntegrationTests {
             "Claude Code · opus",
             "Antigravity · gemini-3.8-flash"
         ])
+    }
+
+    // MARK: - 10. Flattened Single-Level Projects (`Notebook` Appearance & `updateProjectAppearance`)
+
+    @Test("Flattened Projects: createNotebook persists icon/color/summary, updateProjectAppearance updates atomically and survives reopen")
+    func flattenedProjectAppearanceCreateUpdateAndReopen() async throws {
+        let harness = try TestEngineHarness.make()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+
+        // 1. Create single-level Project (Notebook) with explicit icon, color, and summary
+        let createdDTO = try await engine.createNotebook(
+            CreateNotebookRequestDTO(
+                title: "Distributed Consensus Lab",
+                summary: "  Raft, Paxos, and replication invariants.  ",
+                iconName: "network",
+                accentColorHex: "#6366F1"
+            )
+        )
+        #expect(createdDTO.title == "Distributed Consensus Lab")
+        #expect(createdDTO.summary == "Raft, Paxos, and replication invariants.")
+        #expect(createdDTO.iconName == "network")
+        #expect(createdDTO.accentColorHex == "#6366F1")
+
+        // Verify listNotebooks() returns the mapped appearance fields
+        let listed = try await engine.listNotebooks()
+        let listedMatch = try #require(listed.first(where: { $0.id == createdDTO.id }))
+        #expect(listedMatch.summary == "Raft, Paxos, and replication invariants.")
+        #expect(listedMatch.iconName == "network")
+        #expect(listedMatch.accentColorHex == "#6366F1")
+
+        // 2. Partial update via updateProjectAppearance leaves nil fields unchanged
+        let iconOnlyUpdated = try await engine.updateProjectAppearance(
+            notebookID: createdDTO.id,
+            title: nil,
+            summary: nil,
+            iconName: "server.rack",
+            accentColorHex: "#EC4899"
+        )
+        #expect(iconOnlyUpdated.title == "Distributed Consensus Lab")
+        #expect(iconOnlyUpdated.summary == "Raft, Paxos, and replication invariants.")
+        #expect(iconOnlyUpdated.iconName == "server.rack")
+        #expect(iconOnlyUpdated.accentColorHex == "#EC4899")
+
+        // 3. Full update via updateProjectAppearance + empty title validation guard
+        let fullyUpdated = try await engine.updateProjectAppearance(
+            notebookID: createdDTO.id,
+            title: "Consensus & Replication",
+            summary: "Linearizability and log safety proofs.",
+            iconName: "cpu",
+            accentColorHex: "#0EA5E9"
+        )
+        #expect(fullyUpdated.title == "Consensus & Replication")
+        #expect(fullyUpdated.summary == "Linearizability and log safety proofs.")
+        #expect(fullyUpdated.iconName == "cpu")
+        #expect(fullyUpdated.accentColorHex == "#0EA5E9")
+
+        await #expect(throws: DomainError.self) {
+            _ = try await engine.updateProjectAppearance(
+                notebookID: createdDTO.id,
+                title: "   ",
+                summary: nil,
+                iconName: nil,
+                accentColorHex: nil
+            )
+        }
+
+        // 4. Verify persistence across full engine restart
+        await engine.shutdown()
+        let reopenedEngine = try OpenLearningCoreEngine.open(
+            vaultURL: harness.vaultURL,
+            apiKeyStore: InMemoryAPIKeyStore(),
+            enableMemoryPressureMonitor: false
+        )
+        defer { Task { await reopenedEngine.shutdown() } }
+
+        let persisted = try #require(try await reopenedEngine.fetchNotebook(id: createdDTO.id))
+        #expect(persisted.title == "Consensus & Replication")
+        #expect(persisted.summary == "Linearizability and log safety proofs.")
+        #expect(persisted.iconName == "cpu")
+        #expect(persisted.accentColorHex == "#0EA5E9")
+
+        let persistedDTO = try #require(try await reopenedEngine.listNotebooks().first(where: { $0.id == createdDTO.id }))
+        #expect(persistedDTO.summary == "Linearizability and log safety proofs.")
+        #expect(persistedDTO.iconName == "cpu")
+        #expect(persistedDTO.accentColorHex == "#0EA5E9")
     }
 }
