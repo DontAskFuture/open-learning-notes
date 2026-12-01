@@ -234,6 +234,10 @@ cat > "${INFO_PLIST}" <<EOF
     <string>Open Learning Notes accesses files on your Desktop only when you choose to open a vault or import Markdown or PDF sources located there.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Open Learning Notes optionally uses your local network or private tailnet to connect with your paired Phone Remote Control companion.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Open Learning Notes uses your microphone for voice-to-text dictation in chat and notes.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Open Learning Notes uses Apple Speech Recognition to transcribe your voice locally into chat prompts and notes.</string>
 </dict>
 </plist>
 EOF

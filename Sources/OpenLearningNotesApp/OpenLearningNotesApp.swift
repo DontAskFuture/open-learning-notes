@@ -27,6 +27,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appState?.speechDictation.stop()
         guard let state = appState, let engine = state.engine else { return }
         let semaphore = DispatchSemaphore(value: 0)
         Task.detached(priority: .userInitiated) {
@@ -98,6 +99,15 @@ struct OpenLearningNotesApp: App {
                     appState.showSettingsSheet = true
                 }
                 .keyboardShortcut(",", modifiers: .command)
+            }
+
+            CommandGroup(after: .pasteboard) {
+                Divider()
+
+                Button(appState.speechDictation.isListening ? "Stop Voice Dictation" : "Voice Dictation") {
+                    appState.toggleVoiceDictationForActiveView()
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
             }
 
             CommandMenu("Navigate") {

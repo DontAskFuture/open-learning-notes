@@ -518,45 +518,8 @@ extension OpenLearningCoreEngine {
         let start = clock.now
         var runRecord = initialRun
 
-        // Strict closed-world fast refusal when 0 chunks match in `.pinnedOnly` or `.allSources`
-        if hits.isEmpty && groundingMode != .augmented {
-            let refusal = ModeAPromptBuilder.closedWorldRefusalPhrase
-            await runBroker.append(runID: runID, payload: .textDelta(refusal))
-            await runBroker.append(runID: runID, payload: .citationsVerified([]))
-            let durationMs = Self.durationMilliseconds(clock.now - start)
-
-            if let conversationID = request.conversationID {
-                await recordConversationAssistantTurn(
-                    conversationID: conversationID,
-                    contentMarkdown: refusal,
-                    groundingMode: groundingMode,
-                    providerKind: providerKind,
-                    modelID: modelID,
-                    providerLabel: Self.providerDisplayLabel(
-                        providerKind: providerKind,
-                        modelID: modelID,
-                        directAPIProvider: providerSelection.directAPIProvider
-                    ),
-                    railLatencyMs: railLatencyMs,
-                    totalLatencyMs: durationMs,
-                    retrievedChips: initialRail,
-                    verifiedCitations: [],
-                    warningMessage: nil,
-                    providerSessionID: effectiveSessionID,
-                    userTimestamp: userTimestamp
-                )
-            }
-
-            await runBroker.append(runID: runID, payload: .completed(usage: nil, durationMs: durationMs))
-            await runBroker.finish(runID: runID)
-
-            runRecord.status = .completed
-            runRecord.lastSeq = await runBroker.lastSeq(for: runID)
-            runRecord.completedAt = Date()
-            try? await knowledgeStore.upsertLLMRun(runRecord)
-            return
-        }
-
+        // Always invoke the active LLM provider in Mode A — even when 0 source chunks match —
+        // so uncovered topics seamlessly fall back to general model knowledge instead of a dead-end refusal.
         let turnRequest = TurnRequest(
             turnID: turnID,
             notebookID: request.notebookID,
@@ -643,19 +606,31 @@ extension OpenLearningCoreEngine {
 
             await runBroker.append(runID: runID, payload: .citationsVerified(validation.verifiedChips))
 
-            if groundingMode == .augmented {
-                let isBeyond = accumulatedText.localizedCaseInsensitiveContains("beyond sources")
-                    || validation.verifiedChips.isEmpty
-                await runBroker.append(runID: runID, payload: .beyondSourcesWarning(isBeyondSources: isBeyond))
+            let usedModelKnowledgeFallback = hits.isEmpty
+                || validation.verifiedChips.isEmpty
+                || (groundingMode == .augmented && accumulatedText.localizedCaseInsensitiveContains("beyond sources"))
+
+            if usedModelKnowledgeFallback {
+                await runBroker.append(runID: runID, payload: .beyondSourcesWarning(isBeyondSources: true))
+            } else if groundingMode == .augmented {
+                await runBroker.append(runID: runID, payload: .beyondSourcesWarning(isBeyondSources: false))
             }
 
             let elapsedMs = completedDurationMs ?? Self.durationMilliseconds(clock.now - start)
 
             if let conversationID = request.conversationID {
+                // Persist `.augmented` on the assistant message whenever the answer fell back to
+                // general model knowledge (0 verified `[C#]` citations or 0 matching chunks) so the
+                // UI badge renders accurately after restart while preserving the user's configured
+                // conversation & notebook grounding setting untouched.
+                let persistedMessageMode: StrictGroundingMode = usedModelKnowledgeFallback
+                    ? .augmented
+                    : groundingMode
+
                 await recordConversationAssistantTurn(
                     conversationID: conversationID,
                     contentMarkdown: validation.sanitizedText,
-                    groundingMode: groundingMode,
+                    groundingMode: persistedMessageMode,
                     providerKind: providerKind,
                     modelID: resolvedActiveModel,
                     providerLabel: Self.providerDisplayLabel(
@@ -671,6 +646,13 @@ extension OpenLearningCoreEngine {
                     providerSessionID: capturedSessionID,
                     userTimestamp: userTimestamp
                 )
+
+                if persistedMessageMode != groundingMode,
+                   var conversation = try? await knowledgeStore.fetchConversation(id: conversationID)
+                {
+                    conversation.groundingMode = groundingMode
+                    try? await knowledgeStore.updateConversation(conversation)
+                }
             }
 
             await runBroker.append(runID: runID, payload: .completed(usage: finalUsage, durationMs: elapsedMs))
@@ -762,7 +744,15 @@ extension OpenLearningCoreEngine {
         runRecord initialRecord: LLMRun
     ) async {
         var runRecord = initialRecord
-        let fallbackWarning = "No authenticated LLM provider is active (\(reason)). Showing local grounded excerpts from your sources. Configure Claude Code, Antigravity, or a Direct API key in Settings for AI synthesis."
+        let topKeys = Array(builtPrompt.orderedCitationKeys.prefix(4))
+        let topChips = topKeys.compactMap { builtPrompt.citationMap[$0] }
+
+        let fallbackWarning: String
+        if topChips.isEmpty {
+            fallbackWarning = "No authenticated LLM provider is active (\(reason)). Connect Claude Code, Antigravity, or a Direct API key in Settings to answer topics outside your selected sources."
+        } else {
+            fallbackWarning = "No authenticated LLM provider is active (\(reason)). Showing local grounded excerpts from your sources. Configure Claude Code, Antigravity, or a Direct API key in Settings for AI synthesis."
+        }
         await runBroker.append(
             runID: runID,
             payload: .warning(
@@ -771,12 +761,15 @@ extension OpenLearningCoreEngine {
             )
         )
 
-        let topKeys = Array(builtPrompt.orderedCitationKeys.prefix(4))
-        let topChips = topKeys.compactMap { builtPrompt.citationMap[$0] }
-
         let synthesisText: String
         if topChips.isEmpty {
-            synthesisText = ModeAPromptBuilder.closedWorldRefusalPhrase
+            synthesisText = """
+            No matching passages were found in your selected sources for *"\(question)"*, and no authenticated LLM provider is currently connected for general-knowledge fallback.
+
+            To get an answer:
+            - **Connect an AI provider** (`Claude Code`, `Antigravity`, or an Anthropic / OpenAI / Gemini API key) in **Settings** so uncovered topics seamlessly fall back to your LLM.
+            - Or **pin a source** covering this topic to this project for local grounded retrieval.
+            """
         } else {
             var lines: [String] = [
                 "**Local Grounded Summary** for *\"\(question)\"* (offline retrieval mode):",

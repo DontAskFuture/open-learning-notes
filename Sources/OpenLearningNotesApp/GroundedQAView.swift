@@ -12,6 +12,7 @@ struct GroundedQAView: View {
     @State private var hoveredConversationID: ULID?
     @State private var showModelPicker: Bool = false
     @State private var isHoveringModelToggle: Bool = false
+    @State private var isHoveringMicButton: Bool = false
     @FocusState private var composerFocused: Bool
 
     private let starterPrompts: [String] = [
@@ -456,9 +457,15 @@ struct GroundedQAView: View {
 
             // Assistant Response Column
             VStack(alignment: .leading, spacing: 11) {
-                // Single-line expandable retrieved sources disclosure chip + subtle model tag right above the answer
+                // Single-line expandable retrieved sources disclosure chip + subtle model tag + model-knowledge pill
                 let turnModelTag = ModelCatalog.compactTurnBadgeLabel(from: turn.providerLabel)
-                if !turn.groundingRail.isEmpty || turnModelTag != nil {
+                let showModelKnowledgePill = !turn.isStreaming
+                    && turn.errorMessage == nil
+                    && !turn.answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && turn.verifiedChips.isEmpty
+                    && (turn.isBeyondSources || turn.groundingRail.isEmpty || turn.groundingMode == .augmented)
+
+                if !turn.groundingRail.isEmpty || turnModelTag != nil || showModelKnowledgePill {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             if !turn.groundingRail.isEmpty {
@@ -518,6 +525,29 @@ struct GroundedQAView: View {
                                 )
                                 .help(turn.providerLabel)
                             }
+
+                            if showModelKnowledgePill {
+                                HStack(spacing: 4.5) {
+                                    Image(systemName: "brain")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(theme.amberInk)
+                                    Text("Model knowledge")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(theme.amberInk)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8.5)
+                                .padding(.vertical, 4.5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.amberBg)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(theme.amberInk.opacity(theme.isDark ? 0.28 : 0.22), lineWidth: 0.65)
+                                )
+                                .help("Not covered in selected sources — answered from model knowledge")
+                            }
                         }
 
                         if isSourcesExpanded && !turn.groundingRail.isEmpty {
@@ -534,8 +564,8 @@ struct GroundedQAView: View {
                     }
                 }
 
-                // Subtle open-knowledge notice only when Beyond Sources / Augmented mode active
-                if turn.isBeyondSources {
+                // Subtle open-knowledge notice only when Augmented mode active with mixed citations or while streaming
+                if turn.isBeyondSources && turn.groundingMode == .augmented && !showModelKnowledgePill {
                     HStack(spacing: 7) {
                         Image(systemName: "sparkles")
                             .font(.system(size: 11))
@@ -591,7 +621,9 @@ struct GroundedQAView: View {
                 }
 
                 // Compact Cited Sources Row + Subtle Hover Actions
-                let citedChips = turn.verifiedChips.isEmpty ? Array(turn.groundingRail.prefix(3)) : turn.verifiedChips
+                let citedChips = turn.verifiedChips.isEmpty
+                    ? (showModelKnowledgePill ? [] : Array(turn.groundingRail.prefix(3)))
+                    : turn.verifiedChips
                 if !turn.isStreaming && !turn.answerText.isEmpty {
                     if citedChips.count <= 2 {
                         HStack(alignment: .center, spacing: 8) {
@@ -791,10 +823,24 @@ struct GroundedQAView: View {
 
     private func composerCard(theme: ThemePalette) -> some View {
         let canSend = !appState.qaDraftQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isDictating = appState.speechDictation.isActive(for: .chatComposer)
 
         return VStack(spacing: 10) {
+            if let deniedPane = appState.speechDictation.deniedPermissionPane {
+                DictationPermissionHintBar(
+                    pane: deniedPane,
+                    theme: theme,
+                    onOpenSettings: {
+                        appState.speechDictation.openPrivacySettings(for: deniedPane)
+                    },
+                    onDismiss: {
+                        appState.speechDictation.dismissPermissionNotice()
+                    }
+                )
+            }
+
             TextField(
-                "Ask anything about your sources…",
+                isDictating ? "Listening… speak your question" : "Ask anything about your sources…",
                 text: $appState.qaDraftQuestion,
                 axis: .vertical
             )
@@ -869,6 +915,9 @@ struct GroundedQAView: View {
 
                 Spacer()
 
+                // Voice Dictation Toggle (just to the left of Send)
+                composerDictationButton(theme: theme)
+
                 // Crisp Send / Stop Button
                 if appState.isStreamingQA {
                     Button {
@@ -910,8 +959,68 @@ struct GroundedQAView: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(composerFocused ? theme.accent.opacity(0.55) : theme.borderStrong, lineWidth: 0.9)
+                .strokeBorder(
+                    isDictating
+                        ? OLNTheme.fragileCoral.opacity(0.6)
+                        : (composerFocused ? theme.accent.opacity(0.55) : theme.borderStrong),
+                    lineWidth: isDictating ? 1.1 : 0.9
+                )
         )
+        .animation(.easeOut(duration: 0.16), value: isDictating)
+    }
+
+    private func composerDictationButton(theme: ThemePalette) -> some View {
+        let isActive = appState.speechDictation.isActive(for: .chatComposer)
+
+        return Button {
+            composerFocused = true
+            appState.toggleChatDictation()
+        } label: {
+            if isActive {
+                HStack(spacing: 6) {
+                    DictationWaveformBars(
+                        level: appState.speechDictation.audioLevel,
+                        tint: theme.coralInk,
+                        maxHeight: 11,
+                        barWidth: 2.0
+                    )
+                    Text("Listening…")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.coralInk)
+                        .lineLimit(1)
+                    DictationPulsingStopDot(size: 17)
+                }
+                .padding(.leading, 9)
+                .padding(.trailing, 4)
+                .frame(height: 28)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.coralBg)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(OLNTheme.fragileCoral.opacity(0.42), lineWidth: 0.8)
+                )
+            } else {
+                Image(systemName: "mic")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isHoveringMicButton ? theme.inkPrimary : theme.inkSecondary)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        Circle()
+                            .fill(isHoveringMicButton ? theme.hoverRow : theme.cardMuted.opacity(0.72))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(theme.border, lineWidth: 0.7)
+                    )
+            }
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            isHoveringMicButton = hovering
+        }
+        .help(isActive ? "Stop voice dictation (⇧⌘D)" : "Voice dictation (⇧⌘D)")
     }
 
     private func composerModelToggleButton(theme: ThemePalette) -> some View {

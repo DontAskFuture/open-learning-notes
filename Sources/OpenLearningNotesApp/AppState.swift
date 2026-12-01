@@ -153,7 +153,13 @@ final class AppState {
 
     // MARK: Navigation & Modals
 
-    var selectedSection: WorkspaceSection = .qa
+    var selectedSection: WorkspaceSection = .qa {
+        didSet {
+            if selectedSection != oldValue {
+                speechDictation.stop()
+            }
+        }
+    }
     var selectedSourcesTab: SourcesHubTab = .library
     var selectedStudyTab: StudyHubTab = .dailyReview
     var showCommandPalette: Bool = false
@@ -163,6 +169,10 @@ final class AppState {
     var presentedProjectSheet: ProjectSheetMode?
     var activeRenameTarget: RenameTarget?
     var presentedCitationSheet: IdentifiableCitation?
+
+    // MARK: Voice Dictation
+
+    let speechDictation = SpeechDictationController()
 
     // MARK: Private Git Auto-Sync
 
@@ -464,6 +474,10 @@ final class AppState {
         )
 
         applyCLILaunchArguments()
+
+        self.speechDictation.onStatusMessage = { [weak self] message, style in
+            self?.showToast(message, style: style, durationSeconds: 4.5)
+        }
     }
 
     static func defaultVaultURL() -> URL {
@@ -648,12 +662,52 @@ final class AppState {
     }
 
     func shutdownEngine() async {
+        speechDictation.stop()
         noteAutoSaveTask?.cancel()
         activeQATask?.cancel()
         activeCrawlTask?.cancel()
         if let engine {
             await engine.stopGitBackupScheduler()
             await engine.shutdown()
+        }
+    }
+
+    // MARK: Voice Dictation
+
+    func toggleChatDictation() {
+        speechDictation.toggle(
+            target: .chatComposer,
+            initialText: qaDraftQuestion
+        ) { [weak self] updated in
+            self?.qaDraftQuestion = updated
+        }
+    }
+
+    func toggleNotesDictation() {
+        guard activeNoteDocument != nil else {
+            showToast("Select or create a note to dictate into.", style: .info)
+            return
+        }
+        speechDictation.toggle(
+            target: .notesEditor,
+            initialText: activeNoteBodyDraft
+        ) { [weak self] updated in
+            self?.updateActiveNoteBody(updated)
+        }
+    }
+
+    func toggleVoiceDictationForActiveView() {
+        if speechDictation.isListening || speechDictation.isStarting {
+            speechDictation.stop()
+            return
+        }
+        if selectedSection == .notes {
+            toggleNotesDictation()
+        } else {
+            if selectedSection != .qa {
+                selectedSection = .qa
+            }
+            toggleChatDictation()
         }
     }
 
@@ -785,6 +839,7 @@ final class AppState {
     // MARK: Persistent Conversations CRUD
 
     func startNewChat() {
+        speechDictation.stop()
         activeQATask?.cancel()
         isStreamingQA = false
         isDraftingNewChat = true
@@ -796,6 +851,7 @@ final class AppState {
 
     func selectConversation(_ conversationID: ULID) async {
         guard let engine else { return }
+        speechDictation.stop()
         activeQATask?.cancel()
         isStreamingQA = false
         isDraftingNewChat = false
@@ -884,6 +940,8 @@ final class AppState {
                 let turnID = pendingUser?.id ?? message.id
                 let warnings = message.warningMessage
                     .map { $0.components(separatedBy: "\n").filter { !$0.isEmpty } } ?? []
+                let hasAnswerText = !message.contentMarkdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                let isBeyondSources = message.groundingMode == .augmented || (hasAnswerText && message.verifiedCitations.isEmpty)
 
                 turns.append(
                     QAConversationTurn(
@@ -896,7 +954,7 @@ final class AppState {
                         retrievalLatencyMs: message.railLatencyMs.map(Double.init),
                         answerText: message.contentMarkdown,
                         verifiedChips: message.verifiedCitations,
-                        isBeyondSources: message.groundingMode == .augmented,
+                        isBeyondSources: isBeyondSources,
                         warnings: warnings,
                         durationMs: message.totalLatencyMs,
                         isStreaming: false
@@ -952,6 +1010,7 @@ final class AppState {
 
     func selectNotebook(_ notebookID: ULID) async {
         guard selectedNotebookID != notebookID else { return }
+        speechDictation.stop()
         activeQATask?.cancel()
         isStreamingQA = false
         selectedNotebookID = notebookID
@@ -1332,6 +1391,7 @@ final class AppState {
     // MARK: Grounded Q&A & Citations (Persisted in SQLite)
 
     func submitQuestion(_ explicitQuestion: String? = nil) {
+        speechDictation.stop()
         let prompt = (explicitQuestion ?? qaDraftQuestion).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, let engine, let notebookID = selectedNotebookID else { return }
 
@@ -1472,6 +1532,11 @@ final class AppState {
             qaTurns[idx].usage = usage
             qaTurns[idx].durationMs = durationMs
             qaTurns[idx].isStreaming = false
+            let hasAnswerText = !qaTurns[idx].answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if qaTurns[idx].errorMessage == nil,
+               qaTurns[idx].groundingMode == .augmented || (hasAnswerText && qaTurns[idx].verifiedChips.isEmpty) {
+                qaTurns[idx].isBeyondSources = true
+            }
         case .failed(let message):
             qaTurns[idx].errorMessage = message
             qaTurns[idx].isStreaming = false
@@ -1482,6 +1547,11 @@ final class AppState {
         guard let idx = qaTurns.firstIndex(where: { $0.id == turnID }) else { return }
         if let error {
             qaTurns[idx].errorMessage = error
+        } else {
+            let hasAnswerText = !qaTurns[idx].answerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if qaTurns[idx].groundingMode == .augmented || (hasAnswerText && qaTurns[idx].verifiedChips.isEmpty) {
+                qaTurns[idx].isBeyondSources = true
+            }
         }
         qaTurns[idx].isStreaming = false
     }
@@ -1716,6 +1786,7 @@ final class AppState {
 
     func selectNote(_ noteID: ULID) async {
         guard let engine else { return }
+        speechDictation.stop()
         noteAutoSaveTask?.cancel()
         selectedNoteID = noteID
         do {
@@ -2433,6 +2504,7 @@ final class AppState {
     }
 
     func enterDeepIdleMode(hideWindows: Bool = true) async {
+        speechDictation.stop()
         guard let engine else { return }
         await engine.stopGitBackupScheduler()
         let report = await engine.enterDeepIdleWithReport()

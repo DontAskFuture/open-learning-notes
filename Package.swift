@@ -106,6 +106,10 @@ let package = Package(
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
+            ],
+            linkerSettings: [
+                .linkedFramework("Speech"),
+                .linkedFramework("AVFoundation")
             ]
         ),
 

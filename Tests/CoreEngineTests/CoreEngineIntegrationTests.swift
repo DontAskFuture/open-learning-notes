@@ -1419,4 +1419,178 @@ struct CoreEngineIntegrationTests {
         #expect(persistedDTO.iconName == "cpu")
         #expect(persistedDTO.accentColorHex == "#0EA5E9")
     }
+
+    // MARK: - 11. Uncovered Topic Seamless LLM Fallback (Zero Sources, Unrelated Sources & Offline Guidance)
+
+    @Test("Grounded Q&A seamlessly falls back to Mode A LLM when 0 sources match, persists model-knowledge badge without altering notebook setting, and guides offline users")
+    func groundedQASeamlessLLMFallbackWhenUncovered() async throws {
+        let harness = try TestEngineHarness.make()
+        defer { harness.cleanup() }
+        let engine = harness.engine
+
+        // 1. Brand-new notebook with 0 sources in strict `.pinnedOnly` mode
+        let emptyNotebook = try await engine.createNotebook(
+            CreateNotebookRequestDTO(
+                title: "AI Evaluation Study",
+                strictGroundingMode: .pinnedOnly
+            )
+        )
+        let conv = try await engine.createConversation(
+            notebookID: emptyNotebook.id,
+            title: "LLM Eval Core Concepts",
+            groundingMode: .pinnedOnly
+        )
+
+        let question = "hi i want to start study ai eval specifically for llm eval, what's the core concepts"
+        await harness.llmAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "sess-eval-1", model: "mock-sonnet"),
+            .textDelta("Your selected sources don't cover LLM evaluation yet. Here are the core concepts: golden datasets, LLM-as-a-judge rubrics, and regression harnesses [C1]."),
+            .completed(
+                sessionID: "sess-eval-1",
+                usage: TokenUsage(inputTokens: 140, outputTokens: 42),
+                durationMs: 15
+            )
+        ])
+
+        var fallbackEvents: [GroundedAnswerEvent] = []
+        for try await event in engine.askGroundedQuestion(
+            notebookID: emptyNotebook.id,
+            question: question,
+            groundingMode: .pinnedOnly,
+            conversationID: conv.id
+        ) {
+            fallbackEvents.append(event)
+        }
+
+        // Verify the LLM adapter WAS invoked in Mode A (never short-circuited to a dead-end refusal!)
+        let req = try #require(await harness.llmAdapter.lastStreamRequest)
+        #expect(req.trustMode == .closedWorldNoTools)
+        #expect(req.userPrompt.contains("<source_chunks>"))
+        #expect(req.userPrompt.contains(question))
+        #expect(req.systemPrompt.contains("Do NOT stop at \"\(ModeAPromptBuilder.closedWorldRefusalPhrase)\""))
+        #expect(req.systemPrompt.contains("general model knowledge"))
+
+        // Verify streamed events: empty rail, LLM answer (not bare refusal), 0 fabricated citations, beyond-sources pill, completed
+        if case .groundingRail(let rail) = fallbackEvents.first?.payload {
+            #expect(rail.isEmpty)
+        } else {
+            Issue.record("Expected initial .groundingRail([]) event")
+        }
+
+        let streamedText = fallbackEvents.compactMap { event -> String? in
+            if case .textDelta(let delta) = event.payload { return delta }
+            return nil
+        }.joined()
+        #expect(streamedText.contains("golden datasets"))
+        #expect(streamedText != ModeAPromptBuilder.closedWorldRefusalPhrase)
+
+        #expect(fallbackEvents.contains {
+            if case .citationsVerified(let chips) = $0.payload { return chips.isEmpty }
+            return false
+        })
+        #expect(fallbackEvents.contains {
+            if case .beyondSourcesWarning(let isBeyond) = $0.payload { return isBeyond == true }
+            return false
+        })
+        #expect(fallbackEvents.contains {
+            if case .completed = $0.payload { return true }
+            return false
+        })
+
+        // Verify persisted assistant message has 0 fabricated citations and `.augmented` badge marker
+        // while keeping the notebook's and conversation's `.pinnedOnly` setting untouched!
+        let messages = try await engine.loadConversationMessages(conversationID: conv.id)
+        #expect(messages.count == 2)
+        let assistantMsg = messages[1]
+        #expect(assistantMsg.role == .assistant)
+        #expect(assistantMsg.contentMarkdown.contains("golden datasets"))
+        #expect(!assistantMsg.contentMarkdown.contains("[C1]")) // fabricated [C1] stripped!
+        #expect(assistantMsg.verifiedCitations.isEmpty)
+        #expect(assistantMsg.retrievedChips.isEmpty)
+        #expect(assistantMsg.groundingMode == .augmented)
+
+        let persistedNotebook = try #require(try await engine.fetchNotebook(id: emptyNotebook.id))
+        #expect(persistedNotebook.strictGroundingMode == .pinnedOnly)
+        let persistedConv = try #require(try await engine.fetchConversation(id: conv.id))
+        #expect(persistedConv.groundingMode == .pinnedOnly)
+
+        // 2. Unrelated pinned source present (`hits` non-empty or empty) where LLM falls back with 0 `[C#]` citations
+        let unrelatedSource = try await engine.pinMarkdownSource(
+            notebookID: emptyNotebook.id,
+            title: "SQLite WAL Internals",
+            markdown: """
+            # SQLite WAL
+
+            Write-Ahead Logging appends modified pages to a sequential WAL file so readers never block writers.
+            """
+        )
+        #expect(unrelatedSource.trustTier == .pinnedAuthoritative)
+
+        await harness.llmAdapter.setStreamScript([
+            .sessionInitialized(sessionID: "sess-eval-2", model: "mock-sonnet"),
+            .textDelta("Your selected sources focus on SQLite WAL rather than LLM evals. Key eval metrics include faithfulness, groundedness, and pass@k."),
+            .completed(
+                sessionID: "sess-eval-2",
+                usage: TokenUsage(inputTokens: 165, outputTokens: 35),
+                durationMs: 12
+            )
+        ])
+
+        var unrelatedEvents: [GroundedAnswerEvent] = []
+        for try await event in engine.askGroundedQuestion(
+            notebookID: emptyNotebook.id,
+            question: "What metrics are used to evaluate RAG hallucination?",
+            groundingMode: .allSources,
+            conversationID: conv.id
+        ) {
+            unrelatedEvents.append(event)
+        }
+        #expect(unrelatedEvents.contains {
+            if case .citationsVerified(let chips) = $0.payload { return chips.isEmpty }
+            return false
+        })
+        #expect(unrelatedEvents.contains {
+            if case .beyondSourcesWarning(let isBeyond) = $0.payload { return isBeyond == true }
+            return false
+        })
+
+        let messagesAfterTurn2 = try await engine.loadConversationMessages(conversationID: conv.id)
+        #expect(messagesAfterTurn2.count == 4)
+        #expect(messagesAfterTurn2[3].verifiedCitations.isEmpty)
+        #expect(messagesAfterTurn2[3].groundingMode == .augmented)
+        #expect(try await engine.fetchNotebook(id: emptyNotebook.id)?.strictGroundingMode == .pinnedOnly)
+
+        // 3. Offline fallback with 0 matching sources emits helpful Settings/source guidance (not bare refusal)
+        let emptyOfflineNotebook = try await engine.createNotebook(
+            CreateNotebookRequestDTO(title: "Offline Empty Notebook")
+        )
+        await harness.llmAdapter.setStreamScript(
+            [],
+            error: ProviderError.notAuthenticated(provider: .claudeCode, guidance: "Run claude auth login")
+        )
+
+        var offlineEvents: [GroundedAnswerEvent] = []
+        for try await event in engine.askGroundedQuestion(
+            notebookID: emptyOfflineNotebook.id,
+            question: "What are LLM evals?"
+        ) {
+            offlineEvents.append(event)
+        }
+
+        let offlineText = offlineEvents.compactMap { event -> String? in
+            if case .textDelta(let delta) = event.payload { return delta }
+            return nil
+        }.joined()
+        #expect(offlineText != ModeAPromptBuilder.closedWorldRefusalPhrase)
+        #expect(offlineText.contains("Settings"))
+        #expect(offlineText.contains("pin a source"))
+        #expect(offlineEvents.contains {
+            if case .warning(let code, _) = $0.payload { return code == "offline_grounded_fallback" }
+            return false
+        })
+        #expect(offlineEvents.contains {
+            if case .completed = $0.payload { return true }
+            return false
+        })
+    }
 }

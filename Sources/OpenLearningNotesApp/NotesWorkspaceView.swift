@@ -210,6 +210,8 @@ struct NotesWorkspaceView: View {
 
                         Spacer(minLength: 8)
 
+                        notesDictationButton(theme: theme)
+
                         Button {
                             wikilinkQuery = ""
                             showWikilinkPopover = true
@@ -290,6 +292,19 @@ struct NotesWorkspaceView: View {
                     if !doc.anchors.isEmpty {
                         citationStrip(doc: doc, theme: theme)
                     }
+
+                    if let deniedPane = appState.speechDictation.deniedPermissionPane {
+                        DictationPermissionHintBar(
+                            pane: deniedPane,
+                            theme: theme,
+                            onOpenSettings: {
+                                appState.speechDictation.openPrivacySettings(for: deniedPane)
+                            },
+                            onDismiss: {
+                                appState.speechDictation.dismissPermissionNotice()
+                            }
+                        )
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 12)
@@ -325,6 +340,56 @@ struct NotesWorkspaceView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.editorSurface)
             }
+        }
+    }
+
+    // MARK: - Compact Notes Voice Dictation Control
+
+    @ViewBuilder
+    private func notesDictationButton(theme: ThemePalette) -> some View {
+        let isActive = appState.speechDictation.isActive(for: .notesEditor)
+
+        if isActive {
+            Button {
+                appState.toggleNotesDictation()
+            } label: {
+                HStack(spacing: 5.5) {
+                    DictationWaveformBars(
+                        level: appState.speechDictation.audioLevel,
+                        tint: theme.coralInk,
+                        maxHeight: 10,
+                        barWidth: 2.0
+                    )
+                    Text("Listening…")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.coralInk)
+                        .lineLimit(1)
+                    DictationPulsingStopDot(size: 15)
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 3.5)
+                .frame(height: 24)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.coralBg)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(OLNTheme.fragileCoral.opacity(0.45), lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Stop voice dictation (⇧⌘D)")
+        } else {
+            Button {
+                appState.toggleNotesDictation()
+            } label: {
+                Image(systemName: "mic")
+                    .font(.system(size: 11.5))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Dictate into note (⇧⌘D)")
         }
     }
 
